@@ -69,6 +69,10 @@ class BaseCamera(ABC):
     Every concrete camera must implement capture.
     """
 
+    # True when /latest_image must serve a stored frame only once, for adapters
+    # whose loop does not replace it with a new frame on every pass.
+    consume_on_read: bool = False
+
     def __init__(self, camera_id: str, cam_type: str = "static") -> None:
         """
         Args:
@@ -80,9 +84,12 @@ class BaseCamera(ABC):
         self.cam_type = cam_type
         # Last captures of each pose, oldest first. PTZ cameras use their pose ids, static cameras use -1.
         self._frames: Dict[int, Deque[Frame]] = {}
+        # Id of the last frame of each pose handed over by take_frame
+        self._taken: Dict[int, str] = {}
         self._frames_lock = threading.Lock()
 
-    def store_image(self, pose: int, image: Image.Image) -> Frame:
+    def store_image(self, pose: int, image: Image.Image, captured_at: Optional[str] = None) -> Frame:
+        """Store a capture. captured_at is its capture time (UTC, ISO 8601) when known, else now."""
         jpeg = getattr(image, "original_jpeg", None)
         if jpeg is None:
             buffer = BytesIO()
@@ -92,7 +99,7 @@ class BaseCamera(ABC):
             id=f"{_BOOT}-{next(_SEQ)}",
             jpeg=jpeg,
             stored_at=time.monotonic(),
-            captured_at=datetime.now(timezone.utc).isoformat(),
+            captured_at=captured_at or datetime.now(timezone.utc).isoformat(),
         )
         with self._frames_lock:
             self._frames.setdefault(pose, deque(maxlen=FRAME_BUFFER_SIZE)).append(frame)
@@ -107,6 +114,21 @@ class BaseCamera(ABC):
         """Last capture of every pose that has one."""
         with self._frames_lock:
             return {pose: frames[-1] for pose, frames in self._frames.items() if frames}
+
+    def has_untaken_frame(self, pose: int) -> bool:
+        """Whether the last capture of a pose is still waiting for take_frame."""
+        with self._frames_lock:
+            frames = self._frames.get(pose)
+            return bool(frames) and self._taken.get(pose) != frames[-1].id
+
+    def take_frame(self, pose: int) -> Optional[Frame]:
+        """Last capture of a pose, handed over once: None until a new one is stored."""
+        with self._frames_lock:
+            frames = self._frames.get(pose)
+            if not frames or self._taken.get(pose) == frames[-1].id:
+                return None
+            self._taken[pose] = frames[-1].id
+            return frames[-1]
 
     def clear_frames(self) -> None:
         with self._frames_lock:
