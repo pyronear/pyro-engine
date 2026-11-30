@@ -575,7 +575,9 @@ class EncoderWorker:
                 next_deadline += self._interval
 
                 pkt = self._frames.get()
-                if pkt is None:
+                # The store is shared: right after a switch it still holds a frame of the previous
+                # stream, and one frame of another size shifts every later one in the raw pipe.
+                if pkt is None or pkt.array_bgr.shape[:2] != (self.height, self.width):
                     continue
 
                 frame = pkt.array_bgr.copy()

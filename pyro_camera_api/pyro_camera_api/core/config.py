@@ -78,7 +78,7 @@ def stream_profile(cfg: dict) -> str:
 
     A camera with a custom RTSP path or channel stays on it, since its main stream path is unknown.
     """
-    if "rtsp_path" in cfg or "rtsp_channel" in cfg:
+    if any(key in cfg for key in ("rtsp_path", "rtsp_channel", "channel")):
         return "sub"
     return "main" if cfg.get("stream_profile", STREAM_PROFILE) == "main" else "sub"
 

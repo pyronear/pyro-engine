@@ -7,12 +7,13 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 from pyro_camera_api.api import routes_stream
 from pyro_camera_api.core import config
 from pyro_camera_api.services import stream
-from pyro_camera_api.services.anonymizer_rtsp import build_decoder_cmd
+from pyro_camera_api.services.anonymizer_rtsp import EncoderWorker, build_decoder_cmd
 
 
 @pytest.mark.parametrize(
@@ -26,6 +27,7 @@ from pyro_camera_api.services.anonymizer_rtsp import build_decoder_cmd
         # the main stream path of a camera with a custom path is unknown
         ("main", {"rtsp_path": "11"}, "sub"),
         ("main", {"rtsp_channel": "202"}, "sub"),
+        ("main", {"channel": "202"}, "sub"),
     ],
 )
 def test_stream_profile(monkeypatch, default, cfg, expected):
@@ -126,3 +128,17 @@ def test_start_stream_falls_back_to_the_sub_stream_without_the_decoder(decoder, 
     assert response["profile"] == profile
     assert cmd[cmd.index("-i") + 1] == url
     assert ("-hwaccel" in cmd) is decoder
+
+
+def test_encoder_skips_a_frame_left_by_a_stream_of_another_size():
+    frames = MagicMock()
+    frames.get.return_value = SimpleNamespace(array_bgr=np.zeros((360, 640, 3), np.uint8), ts=1.0)
+    encoder = EncoderWorker(frame_store=frames, box_store=MagicMock(), width=1920, height=1080, srt_out="srt://x")
+    encoder._proc = MagicMock()
+    encoder._open = lambda: None
+    encoder._close = lambda: None
+    frames.get.side_effect = lambda: (encoder._stop.set(), frames.get.return_value)[1]
+
+    encoder._run()
+
+    encoder._proc.stdin.write.assert_not_called()
