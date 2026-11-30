@@ -118,7 +118,7 @@ def test_start_stream_falls_back_to_the_sub_stream_without_the_decoder(decoder, 
         patch.dict(module + "RAW_CONFIG", {"cam": {}}, clear=True),
         patch(module + "cancel_focus_and_wait", return_value=True),
         patch(module + "_read_zoom", return_value=0),
-        patch(module + "hevc_decoder_available", return_value=decoder),
+        patch(module + "hevc_decoder_works", return_value=decoder),
         patch(module + "threading.Thread"),
         patch(module + "subprocess.Popen") as popen,
     ):
@@ -142,3 +142,30 @@ def test_encoder_skips_a_frame_left_by_a_stream_of_another_size():
     encoder._run()
 
     encoder._proc.stdin.write.assert_not_called()
+
+
+FLAT = bytes([81]) * (64 * 36)
+PICTURE = bytes(range(256)) * 9
+
+
+@pytest.mark.parametrize(
+    ("device", "stdout", "expected", "runs"),
+    [
+        # a real picture settles it for the life of the container
+        (True, PICTURE * 3, True, 1),
+        # FFmpeg build not matching the kernel: every frame fails and comes out flat. Not kept,
+        # a camera in full darkness is flat too.
+        (True, FLAT * 3, False, 2),
+        (True, PICTURE + FLAT, False, 2),
+        (True, b"", False, 2),
+        (False, PICTURE * 3, False, 0),
+    ],
+)
+def test_hevc_decoder_works(monkeypatch, device, stdout, expected, runs):
+    monkeypatch.setattr(stream, "_hevc_decoder_ok", False)
+    monkeypatch.setattr(stream, "hevc_decoder_available", lambda: device)
+    with patch("pyro_camera_api.services.stream.subprocess.run", return_value=SimpleNamespace(stdout=stdout)) as run:
+        assert stream.hevc_decoder_works("rtsp://cam/main") is expected
+        assert stream.hevc_decoder_works("rtsp://cam/main") is expected
+
+    assert run.call_count == runs

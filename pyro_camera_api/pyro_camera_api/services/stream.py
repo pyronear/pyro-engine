@@ -144,6 +144,46 @@ def hevc_decoder_available() -> bool:
     return False
 
 
+# Set once the decode check below has seen a real picture: the kernel and FFmpeg of a running
+# container do not change. A failed check is not kept, a camera in full darkness is flat too.
+_hevc_decoder_ok = False
+_CHECK_SIZE = (64, 36)
+
+
+def hevc_decoder_works(input_url: str) -> bool:
+    """True when the hardware decoder gives real pictures of this main stream.
+
+    An FFmpeg build that does not match the kernel of the Pi fails on every frame without an error
+    and hands back flat green pictures, so the device being there is not enough: a few frames are
+    decoded, and a flat one means the decoder cannot be used for this stream.
+    """
+    global _hevc_decoder_ok
+    if _hevc_decoder_ok:
+        return True
+    if not hevc_decoder_available():
+        return False
+
+    width, height = _CHECK_SIZE
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-hwaccel", "drm", "-rtsp_transport", "tcp", "-i", input_url]
+    cmd += ["-vf", f"{FROM_FIRST_KEYFRAME},scale={width}:{height},format=gray", "-frames:v", "3"]
+    cmd += ["-f", "rawvideo", "pipe:1"]
+    try:
+        frames = subprocess.run(cmd, capture_output=True, timeout=20, check=False).stdout
+    except subprocess.TimeoutExpired:
+        frames = b""
+
+    last = frames[-width * height :]
+    if len(frames) < width * height:
+        logger.warning("HEVC decoder check got no frame from the camera")
+    elif min(last) == max(last):
+        logger.warning(
+            "HEVC hardware decoder returns flat frames: FFmpeg and kernel do not match, or the image is black"
+        )
+    else:
+        _hevc_decoder_ok = True
+    return _hevc_decoder_ok
+
+
 def main_video_filter(fps: int, height: int) -> str:
     return f"{FROM_FIRST_KEYFRAME},fps={fps},scale=-2:{height}"
 
