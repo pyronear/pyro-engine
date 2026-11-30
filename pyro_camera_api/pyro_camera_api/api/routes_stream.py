@@ -24,7 +24,7 @@ from pyro_camera_api.services.stream import (
     get_processes,
     get_stores,
     get_workers,
-    hevc_decoder_available,
+    hevc_decoder_works,
     is_pipeline_running,
     is_process_running,
     log_ffmpeg_output,
@@ -108,9 +108,9 @@ def start_stream(camera_ip: str, request: Request):
             _pre_stream_zoom[camera_ip] = _read_zoom(camera_ip)
             cfg_stream = STREAMS[camera_ip]
             use_main: bool = cfg_stream.get("profile") == "main"
-            if use_main and not hevc_decoder_available():
-                # Decoding the 4K main stream in software does not hold real time on a Pi
-                logger.warning("[%s] No HEVC hardware decoder, streaming the sub stream instead", camera_ip)
+            if use_main and not hevc_decoder_works(cfg_stream["main_input_url"]):
+                # Decoding the 4K main stream in software does not hold real time on every Pi
+                logger.warning("[%s] No working HEVC hardware decoder, streaming the sub stream instead", camera_ip)
                 use_main = False
             input_url: str = cfg_stream["main_input_url" if use_main else "input_url"]
             output_url: str = cfg_stream["output_url"]
