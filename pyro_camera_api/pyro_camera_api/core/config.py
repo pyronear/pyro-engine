@@ -28,6 +28,9 @@ FFMPEG_PARAMS: dict[str, object] = {
     "b_frames": 0,
     "gop_size": 14,
     "bitrate": "700k",
+    # Cap the rate over 1 s: without it a camera move sends bursts of several times the bitrate
+    "maxrate": "700k",
+    "bufsize": "700k",
     "framerate": 10,
     "preset": "veryfast",
     "tune": "zerolatency",
