@@ -10,10 +10,12 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional, cast
 
-from pyro_camera_api.core.config import FFMPEG_PARAMS
+from pyro_camera_api.core.config import FFMPEG_MAIN_PARAMS, FFMPEG_PARAMS
 from pyro_camera_api.services.anonymizer_rtsp import (
+    FROM_FIRST_KEYFRAME,
     AnonymizerWorker,
     BoxStore,
     EncoderWorker,
@@ -125,28 +127,53 @@ def log_ffmpeg_output(proc: subprocess.Popen, camera_id: str) -> None:
         logger.debug("[ffmpeg %s] %s", camera_id, line.decode(errors="ignore").rstrip())
 
 
-def build_ffmpeg_restream_cmd(input_url: str, output_url: str) -> list[str]:
+# Names of the Raspberry Pi HEVC decoder in /sys/class/video4linux (Pi 5, Pi 4)
+HEVC_DECODERS = {"rpi-hevc-dec", "rpivid"}
+V4L_SYSFS = Path("/sys/class/video4linux")
+DEV = Path("/dev")
+
+
+def hevc_decoder_available() -> bool:
+    """True when the HEVC hardware decoder of the Pi is passed to this container."""
+    for name in V4L_SYSFS.glob("video*/name"):
+        try:
+            if name.read_text().strip() in HEVC_DECODERS and (DEV / name.parent.name).exists():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def main_video_filter(fps: int, height: int) -> str:
+    return f"{FROM_FIRST_KEYFRAME},fps={fps},scale=-2:{height}"
+
+
+def build_ffmpeg_restream_cmd(input_url: str, output_url: str, main: bool = False) -> list[str]:
     """
     Build an ffmpeg command that restreams RTSP to SRT without decode in Python.
 
-    Uses FFMPEG_PARAMS from config, with safe defaults if keys are missing.
+    Uses FFMPEG_PARAMS from config, with safe defaults if keys are missing. With `main`, the input
+    is the camera main stream: it is decoded by the hardware decoder and scaled down.
     """
     params = FFMPEG_PARAMS if isinstance(FFMPEG_PARAMS, dict) else {}
+    if main:
+        params = {**params, **FFMPEG_MAIN_PARAMS}
 
     def get(key: str, default):
         return params.get(key, default)
 
     cmd: list[str] = ["ffmpeg", "-hide_banner", "-loglevel", "warning"]
+    if main:
+        cmd += ["-hwaccel", "drm"]
     if get("discardcorrupt", True):
         cmd += ["-fflags", "discardcorrupt+nobuffer"]
     if get("low_delay", True):
         cmd += ["-flags", "low_delay"]
 
+    cmd += ["-rtsp_transport", get("rtsp_transport", "tcp"), "-i", input_url]
+    if main:
+        cmd += ["-vf", main_video_filter(int(get("framerate", 10)), int(get("height", 1080)))]
     cmd += [
-        "-rtsp_transport",
-        get("rtsp_transport", "tcp"),
-        "-i",
-        input_url,
         "-c:v",
         get("video_codec", "libx264"),
         "-bf",
