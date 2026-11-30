@@ -144,8 +144,9 @@ def hevc_decoder_available() -> bool:
     return False
 
 
-# Outcome of the decode check below. The kernel and FFmpeg of a running container do not change.
-_hevc_decoder_ok: Optional[bool] = None
+# Set once the decode check below has seen a real picture: the kernel and FFmpeg of a running
+# container do not change. A failed check is not kept, a camera in full darkness is flat too.
+_hevc_decoder_ok = False
 _CHECK_SIZE = (64, 36)
 
 
@@ -154,13 +155,12 @@ def hevc_decoder_works(input_url: str) -> bool:
 
     An FFmpeg build that does not match the kernel of the Pi fails on every frame without an error
     and hands back flat green pictures, so the device being there is not enough: a few frames are
-    decoded once, and a flat one means the decoder cannot be used.
+    decoded, and a flat one means the decoder cannot be used for this stream.
     """
     global _hevc_decoder_ok
-    if _hevc_decoder_ok is not None:
-        return _hevc_decoder_ok
+    if _hevc_decoder_ok:
+        return True
     if not hevc_decoder_available():
-        _hevc_decoder_ok = False
         return False
 
     width, height = _CHECK_SIZE
@@ -171,17 +171,16 @@ def hevc_decoder_works(input_url: str) -> bool:
         frames = subprocess.run(cmd, capture_output=True, timeout=20, check=False).stdout
     except subprocess.TimeoutExpired:
         frames = b""
-    if len(frames) < width * height:
-        # camera not answering: nothing learnt about the decoder, check again on the next stream
-        logger.warning("HEVC decoder check got no frame, using the sub stream for this stream")
-        return False
 
     last = frames[-width * height :]
-    _hevc_decoder_ok = min(last) != max(last)
-    if not _hevc_decoder_ok:
+    if len(frames) < width * height:
+        logger.warning("HEVC decoder check got no frame from the camera")
+    elif min(last) == max(last):
         logger.warning(
-            "HEVC hardware decoder returns flat frames (FFmpeg and kernel do not match), using the sub stream"
+            "HEVC hardware decoder returns flat frames: FFmpeg and kernel do not match, or the image is black"
         )
+    else:
+        _hevc_decoder_ok = True
     return _hevc_decoder_ok
 
 

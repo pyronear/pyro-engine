@@ -149,25 +149,23 @@ PICTURE = bytes(range(256)) * 9
 
 
 @pytest.mark.parametrize(
-    ("device", "stdout", "expected", "cached"),
+    ("device", "stdout", "expected", "runs"),
     [
-        (True, PICTURE * 3, True, True),
-        # FFmpeg build not matching the kernel: every frame fails and comes out flat
-        (True, FLAT * 3, False, False),
-        (True, PICTURE + FLAT, False, False),
-        # camera not answering: nothing learnt, the next stream checks again
-        (True, b"", False, None),
-        (False, PICTURE * 3, False, False),
+        # a real picture settles it for the life of the container
+        (True, PICTURE * 3, True, 1),
+        # FFmpeg build not matching the kernel: every frame fails and comes out flat. Not kept,
+        # a camera in full darkness is flat too.
+        (True, FLAT * 3, False, 2),
+        (True, PICTURE + FLAT, False, 2),
+        (True, b"", False, 2),
+        (False, PICTURE * 3, False, 0),
     ],
 )
-def test_hevc_decoder_works(monkeypatch, device, stdout, expected, cached):
-    monkeypatch.setattr(stream, "_hevc_decoder_ok", None)
+def test_hevc_decoder_works(monkeypatch, device, stdout, expected, runs):
+    monkeypatch.setattr(stream, "_hevc_decoder_ok", False)
     monkeypatch.setattr(stream, "hevc_decoder_available", lambda: device)
     with patch("pyro_camera_api.services.stream.subprocess.run", return_value=SimpleNamespace(stdout=stdout)) as run:
         assert stream.hevc_decoder_works("rtsp://cam/main") is expected
-        calls = run.call_count
         assert stream.hevc_decoder_works("rtsp://cam/main") is expected
 
-    assert stream._hevc_decoder_ok is cached
-    # a conclusive check is not run again
-    assert run.call_count == (calls if cached is not None else calls + 1)
+    assert run.call_count == runs
