@@ -1,0 +1,11 @@
+# Raspberry Pi 5: pass the HEVC hardware decoder to the camera API. The "main" stream profile
+# (STREAM_PROFILE=main) needs it, and falls back to the sub stream without it.
+# Enable with COMPOSE_FILE=docker-compose.yml:docker-compose.hevc.yml in .env.
+# The decoder is /dev/video19 plus one of the media devices, whose number can change at boot.
+services:
+  pyro-camera-api:
+    devices:
+      - /dev/video19
+      - /dev/media0
+      - /dev/media1
+      - /dev/media2

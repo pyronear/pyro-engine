@@ -31,9 +31,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_CACHE_HOME=/usr/src/app/data/.cache
 
 # FFmpeg is required by RTSP/SRT streaming. No curl, Git, uv or build environment ships.
+# On ARM it comes from the Raspberry Pi archive: the same 5.1 as Debian, built with the HEVC
+# hardware decoder of the Pi that the "main" stream profile needs.
 RUN --mount=type=cache,id=apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=bind,source=raspberrypi-archive-keyring.gpg,target=/tmp/raspberrypi-archive-keyring.gpg \
     rm -f /etc/apt/apt.conf.d/docker-clean \
+    && if [ "${TARGETARCH}" = "arm64" ]; then \
+        install -m 644 /tmp/raspberrypi-archive-keyring.gpg /usr/share/keyrings/ \
+        && echo "deb [signed-by=/usr/share/keyrings/raspberrypi-archive-keyring.gpg] http://archive.raspberrypi.com/debian/ bookworm main" \
+            > /etc/apt/sources.list.d/raspi.list; \
+    fi \
     && apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg libgomp1 \
     && install -d /usr/src/app/data /usr/src/app/focus_debug \
