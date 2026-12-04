@@ -12,7 +12,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
@@ -39,6 +39,15 @@ TEMPORAL_BOX_CONF = 0.1
 REFINE_CROP = 1024
 REFINE_MAX_BOX = REFINE_CROP / 3
 REFINE_MAX_BOXES = 5  # ~0.5 s per crop on a Raspberry Pi 5
+
+# Native crops sent to the API (NATIVE_CROPS): one region of the stored capture per box, in the format of
+# the uploaded frame, so the same model can be trained on both. A box that does not fit gets a larger
+# 16:9 region, resized down to this size.
+NATIVE_CROP_SIZE = (1280, 720)
+# pyroclient refuses a detection with a larger native crop, so the whole frame would be dropped.
+MAX_NATIVE_CROP_BYTES = 1024 * 1024
+# Captures whose id is remembered: far more than the camera API keeps (FRAME_BUFFER_SIZE, 16 per pose)
+MAX_FRAME_REFS = 1024
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +168,11 @@ class Engine(Predictor):
         self.temporal_job_timeout = temporal_job_timeout
         self.temporal_min_score = temporal_min_score
         self.crop_refine = crop_refine
+        # Set by the caller to send native crops: reads the JPEG of a region (left, top, right, bottom
+        # in pixels, resized down to `width`) of a stored capture, None when it is no longer available.
+        self.native_crop_reader: Optional[Callable[[str, str, Tuple[int, int, int, int], int], Optional[bytes]]] = None
+        # (cam_key, capture timestamp) -> (frame id, native width, native height)
+        self._frame_refs: Dict[Tuple[str, str], Tuple[str, int, int]] = {}
         super().__init__(
             model_path=model_path,
             conf_thresh=conf_thresh,
@@ -523,6 +537,7 @@ class Engine(Predictor):
         cam_id: Optional[str] = None,
         occlusion_bboxes: Optional[Dict[Any, Any]] = None,  # ruff: ignore[unused-method-argument]
         fake_pred: Optional[np.ndarray] = None,
+        frame_id: Optional[str] = None,
     ) -> float:
         """Computes the confidence that the image contains wildfire cues
 
@@ -530,6 +545,7 @@ class Engine(Predictor):
             frame: a PIL image
             cam_id: the name of the camera that sent this image
             occlusion_bboxes: ignored — Engine manages occlusion masks internally via URL fetch
+            frame_id: id of this capture for `native_crop_reader`, to send native crops with its alerts
             fake_pred: replace model prediction by another one for evaluation purposes, need to be given in onnx format:
                 fake_pred = [[x1, x2]
                             [y1, y2]
@@ -637,6 +653,11 @@ class Engine(Predictor):
         extra_boxes = state["event_crop_boxes"] if state["ongoing"] else None
         context_crop = self._build_context_crop(original_frame, preds, extra_boxes)
         conf = self._update_states(context_crop, preds, cam_key, encoded_bytes=encoded_bytes)
+        # A frame the upload already shows at its native size has nothing more to send
+        if frame_id is not None and self.native_crop_reader is not None and original_frame.width > frame.width:
+            self._frame_refs[cam_key, state["last_predictions"][-1][3]] = (frame_id, *original_frame.size)
+            while len(self._frame_refs) > MAX_FRAME_REFS:
+                del self._frame_refs[next(iter(self._frame_refs))]
 
         if self.save_captured_frames:
             self._local_backup(frame, cam_id, is_alert=False, encoded_bytes=encoded_bytes)
@@ -736,7 +757,8 @@ class Engine(Predictor):
                 if sent_bboxes and full_size is not None
                 else None
             )
-            self._stage_alert(crop_, cam_id, ts, sent_bboxes, jpeg_bytes, crop_boxes, scores)
+            native = self._read_native_crops(cam_key, cam_id, ts, sent_bboxes)
+            self._stage_alert(crop_, cam_id, ts, sent_bboxes, jpeg_bytes, crop_boxes, scores, native)
             frames[idx] = (
                 (None, preds_, bboxes, ts, True, None) if temporal else (crop_, preds_, bboxes, ts, True, jpeg_bytes)
             )
@@ -783,6 +805,48 @@ class Engine(Predictor):
         half = side / 2.0
         left, top, right, bottom = Engine._fit_box((cx - half, cy - half, cx + half, cy + half), img_w, img_h)
         return round(left), round(top), round(right), round(bottom)
+
+    @staticmethod
+    def _native_window(bbox: list, img_w: int, img_h: int) -> Tuple[int, int, int, int]:
+        """Region of the frame (pixels) sent as the native crop of `bbox` (normalized coords).
+
+        NATIVE_CROP_SIZE centered on the box and shifted back inside the frame near an edge. It grows,
+        keeping its shape, until the box fits, and is clipped to the frame (so a frame of another
+        shape than 16:9 gives another shape for its largest boxes).
+        """
+        crop_w, crop_h = NATIVE_CROP_SIZE
+        x1, y1, x2, y2 = bbox[0] * img_w, bbox[1] * img_h, bbox[2] * img_w, bbox[3] * img_h
+        scale = max(1.0, (x2 - x1) / crop_w, (y2 - y1) / crop_h)
+        w, h = min(round(crop_w * scale), img_w), min(round(crop_h * scale), img_h)
+        left = max(0, min(round((x1 + x2 - w) / 2), img_w - w))
+        top = max(0, min(round((y1 + y2 - h) / 2), img_h - h))
+        return left, top, left + w, top + h
+
+    def _read_native_crops(
+        self, cam_key: str, cam_id: str, ts: str, bboxes: list
+    ) -> Optional[Tuple[List[bytes], List[Tuple[float, float, float, float]]]]:
+        """Native crop of each box of a frame with its position in the frame, read from the stored capture.
+
+        None when one of them cannot be read (the capture left the camera API buffer, a frame staged
+        long after its capture) or is too large: the API takes one per box or none.
+        """
+        ref = self._frame_refs.get((cam_key, ts))
+        if self.native_crop_reader is None or ref is None or not bboxes:
+            return None
+        frame_id, img_w, img_h = ref
+        read: Dict[Tuple[int, int, int, int], Optional[bytes]] = {}  # boxes close to each other share a region
+        crops, windows = [], []
+        for bbox in bboxes:
+            box = self._native_window(bbox, img_w, img_h)
+            if box not in read:
+                read[box] = self.native_crop_reader(cam_id, frame_id, box, NATIVE_CROP_SIZE[0])
+            crop = read[box]
+            if crop is None or len(crop) > MAX_NATIVE_CROP_BYTES:
+                logger.debug("[%s] No native crop for the frame from %s", cam_id, ts)
+                return None
+            crops.append(crop)
+            windows.append((box[0] / img_w, box[1] / img_h, box[2] / img_w, box[3] / img_h))
+        return crops, windows
 
     def _refine_on_crops(
         self, frame: Image.Image, preds: np.ndarray, occlusion_bboxes: Optional[Dict[Any, Any]] = None
@@ -1058,6 +1122,7 @@ class Engine(Predictor):
         jpeg_bytes: Optional[bytes] = None,
         crop_boxes: Optional[list] = None,
         temporal_scores: Optional[List[float]] = None,
+        native: Optional[Tuple[List[bytes], List[Tuple[float, float, float, float]]]] = None,
     ) -> None:
         # Store information in the queue
         self._alerts.append({
@@ -1070,6 +1135,7 @@ class Engine(Predictor):
             "jpeg_bytes": jpeg_bytes,
             "crop_boxes": crop_boxes,
             "temporal_scores": temporal_scores,  # one per bbox, None when no device score is sent
+            "native": native,  # native crops and their windows, one per bbox, None when not sent
         })
 
     def _process_alerts(self) -> None:
@@ -1104,6 +1170,7 @@ class Engine(Predictor):
                     )
                     _, pose_id = self.cam_creds[cam_id]
                     ip = cam_id.split("_")[0]
+                    native = frame_info.get("native")
                     response = self.api_client[ip].create_detection(
                         jpeg_bytes,
                         bboxes,
@@ -1111,6 +1178,8 @@ class Engine(Predictor):
                         crops=crops,
                         recorded_at=frame_info["ts"],
                         temporal_model_scores=frame_info.get("temporal_scores"),
+                        native_crops=native[0] if native else None,
+                        native_crop_windows=native[1] if native else None,
                     )
 
                     if response.status_code >= 500 or response.status_code in RETRYABLE_STATUS:

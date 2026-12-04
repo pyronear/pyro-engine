@@ -128,6 +128,11 @@ frame, under 341 native pixels) is detected again on a native 1024x1024 crop of 
 position and score of the best crop detection overlapping it, or is dropped when there is none. Larger boxes, and
 cameras whose frame is not larger than the resized one, are left unchanged.
 
+Optional native crops: with `NATIVE_CROPS=true` in `.env`, each alert frame goes out with a 1280x720 region of the
+camera frame at its native resolution around each box (a larger region resized to 1280x720 when the box does not
+fit), read from the captures the camera API keeps. The API cuts its detection crops from them and keeps them for
+training. A frame sent after its capture left the camera API buffer (`FRAME_BUFFER_SIZE`) goes out without them.
+
 Optional temporal validation of alerts: with `COMPOSE_PROFILES=temporal` and `TEMPORAL_API_URL=http://localhost:8082`
 in `.env`, the stack also starts `pyro_temporal_api`. While an alert is ongoing, the engine sends the last frames and
 boxes of that camera pose to it every round and uploads each box with the smoke probability of the tube covering it

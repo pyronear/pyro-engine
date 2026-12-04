@@ -10,7 +10,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import requests
@@ -82,8 +82,12 @@ class SystemController:
         camera_data: Dict[str, Dict[str, Any]],
         pyro_camera_api_url: str,
         heartbeat_file: Optional[str] = None,
+        native_crops: bool = False,
     ) -> None:
         self.engine = engine
+        if native_crops:
+            # Alerts go out with a native resolution crop of each box, read from the camera API frame store
+            engine.native_crop_reader = self._read_native_crop
         self.camera_data = camera_data
         self.is_day = True
         self.last_autofocus: Optional[datetime] = None
@@ -184,6 +188,17 @@ class SystemController:
         except Exception as e:
             logger.error("Could not fetch stream status: %s", e)
             return False
+
+    def _read_native_crop(
+        self, cam_id: str, frame_id: str, crop: Tuple[int, int, int, int], width: int
+    ) -> Optional[bytes]:
+        ip, _, pose = cam_id.partition("_")
+        try:
+            return self.camera_api_client.get_frame_crop(ip, int(pose or -1), frame_id, crop, width=width)
+        except Exception as e:
+            # Expected once the capture left the frame store: the alert goes out without native crops
+            logger.debug("[%s] Could not read a native crop of frame %s: %s", cam_id, frame_id, e)
+            return None
 
     def _safe_get_latest_image(self, ip: str, pose: int) -> Optional[Image.Image]:
         try:
@@ -336,7 +351,7 @@ class SystemController:
                 self.engine._states.pop(cam_id, None)
             return None
         self._night_frames[cam_id] = 0
-        conf = float(self.engine.predict(frame, cam_id))
+        conf = float(self.engine.predict(frame, cam_id, frame_id=frame.info.get("frame_id")))
         # Stored after predict, so a failed prediction is retried on the next pass.
         self._last_frame_digest[cam_id] = digest
         return conf

@@ -1,1 +1,1 @@
-pyroclient @ git+https://github.com/pyronear/pyro-api.git@f2c16044c14a22c12cb5df871a38987c78fe3dbd#subdirectory=client
+pyroclient @ git+https://github.com/pyronear/pyro-api.git@6cb1a0281fc1acf40503302ffbc38fc4771d3151#subdirectory=client

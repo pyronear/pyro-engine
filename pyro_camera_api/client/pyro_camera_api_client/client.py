@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import io
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from PIL import Image
@@ -164,7 +164,33 @@ class PyroCameraAPIClient:
         if resp.status_code == 204 or not resp.content:
             return None
 
-        return Image.open(io.BytesIO(resp.content)).convert("RGB")
+        image = Image.open(io.BytesIO(resp.content)).convert("RGB")
+        # Id of the capture in the frame store, to read it again with get_frame_crop
+        image.info["frame_id"] = resp.headers.get("X-Frame-Id")
+        return image
+
+    def get_frame_crop(
+        self,
+        camera_ip: str,
+        pose: int,
+        frame_id: str,
+        crop: Tuple[int, int, int, int],
+        width: Optional[int] = None,
+        quality: Optional[int] = None,
+    ) -> bytes:
+        """JPEG of a region (left, top, right, bottom in pixels) of a stored capture, cut at native
+        resolution, or resized down to `width`. HTTP 404 once the capture left the buffer."""
+        params: Dict[str, Any] = {
+            "camera_ip": camera_ip,
+            "pose": pose,
+            "frame_id": frame_id,
+            "crop": ",".join(str(v) for v in crop),
+        }
+        if width is not None:
+            params["width"] = width
+        if quality is not None:
+            params["quality"] = quality
+        return self._request("GET", "/cameras/frame", params=params).content
 
     # ------------------------------------------------------------------
     # PTZ control
