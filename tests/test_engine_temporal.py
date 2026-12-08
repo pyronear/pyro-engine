@@ -3,6 +3,7 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://opensource.org/licenses/Apache-2.0> for full license details.
 
+import io
 from itertools import count
 from unittest.mock import MagicMock
 
@@ -414,6 +415,33 @@ def test_event_too_short_to_score_is_dropped_and_does_not_count_in_the_next(tmp_
     assert temporal.windows() == [ids]
     assert not engine._alerts
     assert not set(short) & set(ids)
+
+
+def _size(jpeg):
+    return Image.open(io.BytesIO(jpeg)).size
+
+
+def test_native_frames_are_scored_and_resized_ones_uploaded(tmp_path, monkeypatch):
+    temporal = FakeTemporal([done((BOX, 0.9))] * 3)
+    engine = _engine(tmp_path, temporal, frame_size=(36, 64), temporal_native_frames=True)
+    _quiet(engine)
+    _fire(engine, 2)  # the first one is a lead-up frame, taken from the detection window
+    assert [_size(jpeg) for _, jpeg, _ in temporal.submitted[-1][1]] == [(128, 72)] * 2
+    assert engine._alerts
+    assert all(_size(alert["jpeg_bytes"]) == (64, 36) for alert in engine._alerts)
+    # Entries leave with their frame; a frame above the service limit is scored resized
+    assert len(engine._states[CAM]["native_jpegs"]) == 2
+    monkeypatch.setattr("pyroengine.engine.TEMPORAL_MAX_FRAME_BYTES", 10)
+    _fire(engine)
+    assert _size(temporal.submitted[-1][1][-1][1]) == (64, 36)
+    assert len(engine._states[CAM]["native_jpegs"]) == 1
+
+
+def test_resized_frames_are_scored_without_the_flag(tmp_path):
+    temporal = FakeTemporal([done((BOX, 0.9))])
+    engine = _engine(tmp_path, temporal, frame_size=(36, 64))
+    _fire(engine, 2)
+    assert [_size(jpeg) for _, jpeg, _ in temporal.submitted[-1][1]] == [(64, 36)] * 2
 
 
 def test_disabled_without_url(tmp_path, mock_wildfire_image):
