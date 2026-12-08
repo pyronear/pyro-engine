@@ -12,7 +12,7 @@ import numpy as np
 import numpy.typing as npt
 from PIL import Image
 
-from .utils import box_iou, nms
+from .utils import MIN_IOU, box_iou, nms
 from .vision import Classifier
 
 __all__ = ["Predictor"]
@@ -30,7 +30,6 @@ class Predictor:
         model_path: path to an ONNX model file; if None, the default NCNN model is downloaded
         conf_thresh: confidence threshold above which an alert is considered active
         model_conf_thresh: per-frame confidence threshold passed to the YOLO model
-        max_bbox_size: discard detections wider than this fraction of the image
         nb_consecutive_frames: sliding-window size for temporal smoothing
         frame_size: if set, resize each frame to (H, W) before inference
         cam_ids: list of camera IDs to pre-initialise state for
@@ -50,7 +49,6 @@ class Predictor:
         model_path: Optional[str] = None,
         conf_thresh: float = 0.15,
         model_conf_thresh: float = 0.05,
-        max_bbox_size: float = 0.4,
         nb_consecutive_frames: int = 8,
         frame_size: Optional[Tuple[int, int]] = None,
         cam_ids: Optional[List[str]] = None,
@@ -60,12 +58,9 @@ class Predictor:
         if nb_consecutive_frames < 2:
             raise ValueError(f"nb_consecutive_frames must be >= 2, got {nb_consecutive_frames}")
         self.verbose = verbose
-        self.model = Classifier(
-            model_path=model_path, conf=model_conf_thresh, max_bbox_size=max_bbox_size, verbose=verbose, **kwargs
-        )
+        self.model = Classifier(model_path=model_path, conf=model_conf_thresh, verbose=verbose, **kwargs)
         self.conf_thresh = conf_thresh
         self.model_conf_thresh = model_conf_thresh
-        self.max_bbox_size = max_bbox_size
         self.nb_consecutive_frames = nb_consecutive_frames
         self.frame_size = frame_size
 
@@ -113,7 +108,7 @@ class Predictor:
             candidates = nms(pool)
             # box_iou(A, B) returns shape (len(B), len(A)); call with (pool, candidates) -> (n_cand, n_pool)
             ious_pool = box_iou(pool[:, :4], candidates[:, :4])
-            overlap = ious_pool > 0  # (n_cand, n_pool)
+            overlap = ious_pool > MIN_IOU  # (n_cand, n_pool)
             counts = overlap.sum(axis=1)
             sums = (overlap * pool[:, 4]).sum(axis=1)
             combine_conf = sums / nb
@@ -128,7 +123,7 @@ class Predictor:
             if valid_candidates.shape[0] and preds.shape[0]:
                 # ious_preds shape: (n_valid, n_preds)
                 ious_preds = box_iou(preds[:, :4], valid_candidates[:, :4])
-                overlap_preds = ious_preds > 0
+                overlap_preds = ious_preds > MIN_IOU
                 has_match = overlap_preds.any(axis=0)
                 if has_match.any():
                     matched_cand = overlap_preds.argmax(axis=0)
@@ -188,7 +183,6 @@ class Predictor:
                 preds = np.empty((0, 5))
             else:
                 preds = self.model.post_process(fake_pred, pad=(0, 0))
-                preds = preds[(preds[:, 2] - preds[:, 0]) < self.max_bbox_size, :]
                 preds = np.reshape(preds, (-1, 5))
 
         logger.debug("[%s] Raw predictions: %s", cam_key, preds)
