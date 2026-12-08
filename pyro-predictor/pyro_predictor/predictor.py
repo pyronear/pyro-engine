@@ -12,7 +12,7 @@ import numpy as np
 import numpy.typing as npt
 from PIL import Image
 
-from .utils import box_iou, nms
+from .utils import MIN_IOU, box_iou, nms
 from .vision import Classifier
 
 __all__ = ["Predictor"]
@@ -108,7 +108,7 @@ class Predictor:
             candidates = nms(pool)
             # box_iou(A, B) returns shape (len(B), len(A)); call with (pool, candidates) -> (n_cand, n_pool)
             ious_pool = box_iou(pool[:, :4], candidates[:, :4])
-            overlap = ious_pool > 0  # (n_cand, n_pool)
+            overlap = ious_pool > MIN_IOU  # (n_cand, n_pool)
             counts = overlap.sum(axis=1)
             sums = (overlap * pool[:, 4]).sum(axis=1)
             combine_conf = sums / nb
@@ -123,7 +123,7 @@ class Predictor:
             if valid_candidates.shape[0] and preds.shape[0]:
                 # ious_preds shape: (n_valid, n_preds)
                 ious_preds = box_iou(preds[:, :4], valid_candidates[:, :4])
-                overlap_preds = ious_preds > 0
+                overlap_preds = ious_preds > MIN_IOU
                 has_match = overlap_preds.any(axis=0)
                 if has_match.any():
                     matched_cand = overlap_preds.argmax(axis=0)

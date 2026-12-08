@@ -8,7 +8,12 @@ import cv2
 import numpy as np
 from tqdm import tqdm
 
-__all__ = ["DownloadProgressBar", "letterbox", "nms", "xywh2xyxy"]
+__all__ = ["MIN_IOU", "DownloadProgressBar", "letterbox", "nms", "xywh2xyxy"]
+
+# Two boxes are the same detection above this IoU (NMS, multi-frame grouping). A small box inside a box
+# 20x larger stays apart, so a wide detection cannot vouch for unrelated small ones or hide a new
+# small fire, while a plume growing over the window still groups.
+MIN_IOU = 0.05
 
 
 def xywh2xyxy(x: np.ndarray):
@@ -95,12 +100,12 @@ def box_iou(box1: np.ndarray, box2: np.ndarray, eps: float = 1e-7):
     return inter / (area1 + area2[:, None] - inter + eps)
 
 
-def nms(boxes: np.ndarray, overlapThresh: int = 0):
+def nms(boxes: np.ndarray, overlapThresh: float = MIN_IOU):
     """Non maximum suppression
 
     Args:
         boxes (np.ndarray): A numpy array of shape (N, 4) representing N bounding boxes in (x1, y1, x2, y2, conf) format
-        overlapThresh (int, optional): iou threshold. Defaults to 0.
+        overlapThresh (float, optional): iou threshold. Defaults to MIN_IOU.
 
     Returns:
         boxes: Boxes after NMS
