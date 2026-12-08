@@ -11,9 +11,10 @@ from tqdm import tqdm
 __all__ = ["MIN_IOU", "DownloadProgressBar", "letterbox", "nms", "xywh2xyxy"]
 
 # Two boxes are the same detection above this IoU (NMS, multi-frame grouping). A small box inside a box
-# 20x larger stays apart, so a wide detection cannot vouch for unrelated small ones or hide a new
-# small fire, while a plume growing over the window still groups.
-MIN_IOU = 0.05
+# 100x larger stays apart, so a wide detection cannot vouch for unrelated small ones or hide a new
+# small fire. Kept this low on purpose: a drifting plume often overlaps its previous box by 0.02 to 0.05,
+# and on the 2026 summer replay 0.01 lost no fire sequence while 0.05 lost 3.
+MIN_IOU = 0.01
 
 
 def xywh2xyxy(x: np.ndarray):
