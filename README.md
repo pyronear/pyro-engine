@@ -128,6 +128,11 @@ frame, under 341 native pixels) is detected again on a native 1024x1024 crop of 
 position and score of the best crop detection overlapping it, or is dropped when there is none. Larger boxes, and
 cameras whose frame is not larger than the resized one, are left unchanged.
 
+Optional native frames for temporal validation: with `TEMPORAL_NATIVE_FRAMES=true` in `.env`, the temporal model
+scores the camera frame at its native size instead of the resized one, so the patch it cuts around small or distant
+smoke keeps its detail. Uploads to the API are unchanged. The temporal service then decodes up to 10 native frames per
+job, which costs more RAM and CPU.
+
 Optional temporal validation of alerts: with `COMPOSE_PROFILES=temporal` and `TEMPORAL_API_URL=http://localhost:8082`
 in `.env`, the stack also starts `pyro_temporal_api`. While an alert is ongoing, the engine sends the last frames and
 boxes of that camera pose to it every round and uploads each box with the smoke probability of the tube covering it
