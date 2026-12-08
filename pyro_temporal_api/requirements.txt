@@ -6,6 +6,7 @@ annotated-types==0.8.0
     # via pydantic
 anyio==4.15.1
     # via
+    #   fastapi
     #   httpx
     #   starlette
     #   watchfiles
@@ -21,9 +22,9 @@ colorama==0.4.6 ; sys_platform == 'win32'
     # via
     #   tqdm
     #   uvicorn
-fastapi==0.133.1
+fastapi==0.163.2
     # via pyro-temporal-api
-filelock==4.2.12
+filelock==4.3.3
     # via huggingface-hub
 flatbuffers==25.12.19
     # via onnxruntime
@@ -55,6 +56,8 @@ numpy==1.26.4
     #   temporal-model-core
 onnxruntime==1.29.0
     # via temporal-model-core
+opentelemetry-api==1.46.1
+    # via fastapi
 packaging==26.3
     # via
     #   huggingface-hub
@@ -90,6 +93,7 @@ typing-extensions==4.16.0
     #   anyio
     #   fastapi
     #   huggingface-hub
+    #   opentelemetry-api
     #   pydantic
     #   pydantic-core
     #   starlette
