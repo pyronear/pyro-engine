@@ -24,7 +24,7 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   uvicorn
 fastapi==0.163.2
     # via pyro-temporal-api
-filelock==4.3.3
+filelock==4.3.0
     # via huggingface-hub
 flatbuffers==25.12.19
     # via onnxruntime
