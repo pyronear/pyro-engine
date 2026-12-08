@@ -789,8 +789,8 @@ class Engine(Predictor):
     ) -> np.ndarray:
         """Re-detect the top small boxes on a native REFINE_CROP crop of `frame`.
 
-        Each refined box is replaced by the best crop detection overlapping it (position and score), or
-        dropped when none does. Large boxes and boxes beyond REFINE_MAX_BOXES are kept unchanged. The
+        Each refined box is replaced by the crop detection with the best IoU against it (position and score),
+        or dropped when none overlaps it. Large boxes and boxes beyond REFINE_MAX_BOXES are kept unchanged. The
         result keeps the classifier's guarantees: no overlapping boxes, none on an occlusion mask, most
         confident first.
         """
@@ -811,10 +811,9 @@ class Engine(Predictor):
             mapped = crop_preds.copy()
             mapped[:, [0, 2]] = (left + crop_preds[:, [0, 2]] * (right - left)) / w
             mapped[:, [1, 3]] = (top + crop_preds[:, [1, 3]] * (bottom - top)) / h
-            overlap = (np.minimum(mapped[:, 2], box[2]) > np.maximum(mapped[:, 0], box[0])) & (
-                np.minimum(mapped[:, 3], box[3]) > np.maximum(mapped[:, 1], box[1])
-            )
-            best = mapped[overlap][mapped[overlap][:, 4].argmax()] if overlap.any() else None
+            # Closest crop detection, not the most confident: a neighbour that only touches the box must not win
+            ious = np.reshape(box_iou(mapped[:, :4], box[None, :4]), -1)
+            best = mapped[np.argmax(ious)] if ious.size and np.max(ious) > 0 else None
             logger.debug("Crop refine: %s -> %s", np.round(box, 3), None if best is None else np.round(best, 3))
             if best is not None:
                 out.append(best)

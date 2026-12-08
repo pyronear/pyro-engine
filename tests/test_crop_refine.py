@@ -23,12 +23,12 @@ def refine(preds, crop_preds, size=(3840, 2160), masks=None):
     return out, engine.model.sizes
 
 
-def test_box_takes_the_best_overlapping_crop_detection():
+def test_box_takes_the_closest_crop_detection():
     # 77x43 px box centred at (1920, 1080): window (1408, 568, 2432, 1592)
     box = [0.49, 0.49, 0.51, 0.51, 0.3]
     crop = [
-        [0.45, 0.45, 0.55, 0.55, 0.6],  # overlaps
-        [0.48, 0.48, 0.52, 0.52, 0.8],  # overlaps, best
+        [0.45, 0.45, 0.55, 0.55, 0.6],  # overlaps, IoU 0.31
+        [0.48, 0.48, 0.52, 0.52, 0.8],  # overlaps, IoU 0.51
         [0.0, 0.0, 0.05, 0.05, 0.9],  # elsewhere in the crop
     ]
     out, sizes = refine([box], crop)
@@ -46,6 +46,15 @@ def test_box_takes_the_best_overlapping_crop_detection():
         ],
         rtol=1e-5,
     )
+
+
+def test_a_confident_neighbour_touching_the_box_does_not_replace_it():
+    # Smoke A (0.3) next to a cloud B: on the crop the model finds A' (0.4) and B' (0.8), B' touches A
+    box = [0.49, 0.49, 0.51, 0.51, 0.3]
+    smoke = [0.48, 0.48, 0.52, 0.52, 0.4]
+    cloud = [0.535, 0.45, 0.7, 0.55, 0.8]  # starts 3 px inside the box
+    out, _ = refine([box], [smoke, cloud])
+    np.testing.assert_allclose(out[:, 4], [0.4])
 
 
 def test_boxes_resolving_to_the_same_crop_detection_are_merged():
