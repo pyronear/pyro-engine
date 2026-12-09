@@ -163,7 +163,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--backup-size",
         type=int,
-        default=10000,
+        default=80000,
         help="Max MB used on the filesystem holding the backup (10%% is always kept free), oldest days are deleted first",
     )
     parser.add_argument(

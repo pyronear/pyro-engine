@@ -240,8 +240,14 @@ def test_local_backup_folder(tmp_path):
     engine._local_backup(None, "cam", is_alert=False, encoded_bytes=b"jpg")
     assert not backup.exists()
 
-    # Root present: frame saved under save/<day>/<cam_id>/
+    # Then the folder is not probed again until the retry period ends (an automount probe can block 10 s)
+    with patch.object(Path, "is_dir") as mock_is_dir:
+        engine._local_backup(None, "cam", is_alert=False, encoded_bytes=b"jpg")
+        assert mock_is_dir.call_count == 0
+
+    # Root present after the retry period: frame saved under save/<day>/<cam_id>/
     backup.mkdir(parents=True)
+    engine._backup_retry_at = 0.0
     engine._local_backup(None, "cam", is_alert=False, encoded_bytes=b"jpg")
     saved = list(backup.glob("save/*/cam/*.jpg"))
     assert len(saved) == 1
@@ -262,13 +268,16 @@ def test_local_backup_folder(tmp_path):
     with patch.object(Path, "replace", side_effect=OSError("I/O error")):
         engine._local_backup(None, "cam3", is_alert=False, encoded_bytes=b"jpg")
     assert not list(backup.glob("save/*/cam3/*.jpg"))
+    engine._backup_retry_at = 0.0
     with patch.object(Path, "is_dir", side_effect=OSError("I/O error")):
         engine._local_backup(None, "cam", is_alert=False, encoded_bytes=b"jpg")
+    engine._backup_retry_at = 0.0
 
-    # A failed cleanup is retried on the next frame instead of being throttled for an hour
+    # A failed cleanup is retried after the retry period instead of being throttled for an hour
     engine._last_backup_clean = -3600.0
     with patch.object(engine, "_clean_local_backup", side_effect=[OSError("I/O error"), None]) as mock_clean:
         engine._local_backup(None, "cam", is_alert=False, encoded_bytes=b"jpg")
+        engine._backup_retry_at = 0.0
         engine._local_backup(None, "cam", is_alert=False, encoded_bytes=b"jpg")
         assert mock_clean.call_count == 2
 

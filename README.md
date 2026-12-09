@@ -176,7 +176,7 @@ with the default: the oldest days are deleted first, `save/` before `alerts/`. T
 (this erases it):
 
 ```bash
-sudo mkfs.ext4 -L pyro-usb /dev/sda1
+sudo mkfs.ext4 -m 0 -L pyro-usb /dev/sda1
 sudo mkdir -p /mnt/usb
 echo "UUID=$(sudo blkid -s UUID -o value /dev/sda1) /mnt/usb ext4 defaults,nofail,x-systemd.device-timeout=10s,x-systemd.automount 0 2" | sudo tee -a /etc/fstab
 sudo systemctl daemon-reload && sudo systemctl start mnt-usb.automount

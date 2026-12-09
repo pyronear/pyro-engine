@@ -50,6 +50,9 @@ CONTEXT_MAX_SIDE = 1024
 CONTEXT_JPEG_QUALITY = 95
 # Padding applied around a bbox cluster for the final 224x224 detection crops.
 CROP_PADDING = 0.20
+# After a failed frame save (key unplugged, I/O error), wait this long before touching the backup folder again:
+# with the systemd automount each probe of a missing key can block for the device timeout (10 s).
+BACKUP_RETRY_PERIOD = 300
 # JPEG quality of the uploaded 224x224 detection crop: a bit lower when it was downscaled from a
 # larger region, a bit higher for small crops kept near native size (still without chroma subsampling).
 CROP_JPEG_QUALITY_LARGE = 90
@@ -123,7 +126,7 @@ class Engine(Predictor):
         frame_saving_period: Optional[int] = None,
         cache_size: int = 100,
         cache_folder: str = "data/",
-        backup_size: int = 30,
+        backup_size: int = 80000,
         jpeg_quality: int = 80,
         day_time_strategy: Optional[str] = None,
         save_captured_frames: Optional[bool] = False,
@@ -192,6 +195,7 @@ class Engine(Predictor):
         self._backup_folder = Path(backup_folder) if backup_folder else Path(cache_folder) / "backup"
         self._last_backup_clean = -3600.0
         self._backup_unavailable = False  # already warned, do not log on every frame
+        self._backup_retry_at = 0.0  # time.monotonic() before which saving is skipped after a failure
 
         # Augment states with API-specific fields. Anchor the daily pose timestamp at
         # construction so a startup after noon does not trigger an immediate send;
@@ -1112,18 +1116,17 @@ class Engine(Predictor):
         """
         if img is None and encoded_bytes is None:
             return
+        if time.monotonic() < self._backup_retry_at:
+            return
         folder = "alerts" if is_alert else "save"
         try:
             # The root is never created here, so an unmounted USB key does not fill the SD card
             if not self._backup_folder.is_dir():
-                if not self._backup_unavailable:
-                    logger.warning(f"Backup folder {self._backup_folder} is missing, frames are not saved")
-                self._backup_unavailable = True
-                return
+                raise FileNotFoundError(f"backup folder {self._backup_folder} is missing")
             backup_cache = self._backup_folder / folder
             backup_cache.mkdir(exist_ok=True)
             # Cleanup runs once per hour; the timestamp is set after it succeeds, so a failure
-            # (key unplugged) is retried on the next frame.
+            # (key unplugged) is retried with the next saved frame.
             now = time.monotonic()
             if now - self._last_backup_clean >= 3600:
                 self._clean_local_backup()
@@ -1143,8 +1146,9 @@ class Engine(Predictor):
             self._backup_unavailable = False
         except OSError as e:
             if not self._backup_unavailable:
-                logger.warning(f"Unable to save frame in {self._backup_folder}: {e}")
+                logger.warning("Frames are not saved, retrying every %d s: %s", BACKUP_RETRY_PERIOD, e)
             self._backup_unavailable = True
+            self._backup_retry_at = time.monotonic() + BACKUP_RETRY_PERIOD
 
     def _clean_local_backup(self) -> None:
         """Delete the oldest days of the backup, save/ first then alerts/, while the filesystem holding
