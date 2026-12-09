@@ -41,6 +41,18 @@ def test_unknown_pre_stream_zoom_falls_back_to_zero():
     cam.start_zoom_focus.assert_called_once_with(position=0)
 
 
+def test_restart_after_a_dead_stream_keeps_the_first_saved_zoom():
+    """A stream that died was never stopped, so the camera may still be at the
+    stream zoom: the next start must not save it over the hand-set one."""
+    cam = _camera(7)
+    with patch.dict(REGISTRY, {"cam": cam}, clear=True), patch(STOP, return_value="cam"):
+        stream.save_pre_stream_zoom("cam")
+        cam.get_focus_level.return_value = {"focus": 336, "zoom": 30}
+        stream.save_pre_stream_zoom("cam")
+        stream.stop_any_running_stream(app=None)
+    cam.start_zoom_focus.assert_called_once_with(position=7)
+
+
 def test_nothing_stopped_means_no_zoom_command():
     cam = _camera(7)
     with patch.dict(REGISTRY, {"cam": cam}, clear=True), patch(STOP, return_value=None):

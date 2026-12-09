@@ -56,7 +56,15 @@ _pre_stream_zoom: dict[str, int] = {}
 
 
 def save_pre_stream_zoom(camera_id: str) -> None:
-    """Remember the camera's current zoom, or 0 when it cannot tell."""
+    """Remember the camera's current zoom, or 0 when it cannot tell.
+
+    A value still saved means the camera's last stream died without a stop
+    (or failed to start): its zoom was never restored and the camera may still
+    sit at the stream zoom, so the first saved value is kept.
+    """
+    # ponytail: a dead stream's zoom is restored only at its next stream stop
+    if camera_id in _pre_stream_zoom:
+        return
     try:
         zoom = (cast(FocusControl, CAMERA_REGISTRY[camera_id]).get_focus_level() or {}).get("zoom")
     except Exception as exc:
