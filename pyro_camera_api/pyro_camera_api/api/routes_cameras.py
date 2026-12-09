@@ -265,12 +265,16 @@ def get_latest_image(
     else one encoding at quality 95. If there is no image for the requested pose, or it is older
     than max_age_s (for example a hung patrol thread), the endpoint returns HTTP 204 with an
     empty body. X-Frame-Id identifies the capture for /frame.
+
+    Adapters with consume_on_read serve each frame once. X-Captured-At is the capture time when
+    the adapter knows it, else the time the image was stored.
     """
     cam = CAMERA_REGISTRY.get(camera_ip)
     if cam is None:
         raise HTTPException(status_code=404, detail="Unknown camera")
 
-    frame = cam.latest_frames().get(pose)
+    # Served once; a stale frame is taken too, so the adapter can store the next one.
+    frame = cam.take_frame(pose) if cam.consume_on_read else cam.latest_frames().get(pose)
     if frame is None or time.monotonic() - frame.stored_at > max_age_s:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
     return _frame_response(frame, None if quality is None else _encode(frame.decode(), quality))
