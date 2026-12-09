@@ -1,7 +1,9 @@
 import logging
+from collections import deque
 
 import numpy as np
 from pyro_predictor import Classifier, Predictor
+from pyro_predictor.utils import nms
 
 
 def test_predictor_direct_import():
@@ -104,3 +106,32 @@ def test_classifier_does_not_configure_root_logger(tmpdir_factory):
     root_handlers = list(logging.root.handlers)
     Classifier(model_folder=folder, format="onnx", verbose=False)
     assert logging.root.handlers == root_handlers
+
+
+def _scores(frames, nb=5, thresh=0.25):
+    """Run _update_states on one list of (x1, y1, x2, y2, conf) boxes per frame, without a model."""
+    predictor = Predictor.__new__(Predictor)
+    predictor.nb_consecutive_frames, predictor.conf_thresh = nb, thresh
+    predictor._states = {"c": {"ongoing": False, "last_predictions": deque(maxlen=30)}}
+    return [predictor._update_states(None, np.array(f, dtype=float).reshape(-1, 5), "c") for f in frames]
+
+
+SMALL = [[x, 0.4, x + 0.05, 0.45, 0.2] for x in (0.05, 0.3, 0.55, 0.8)]
+
+
+def test_wide_box_does_not_group_unrelated_small_boxes():
+    """A wide box touching small boxes seen at different places does not add them up into an alert."""
+    assert _scores([[b] for b in SMALL] + [[]])[-1] == 0
+    assert _scores([[b] for b in SMALL] + [[[0.0, 0.3, 0.95, 0.6, 0.5]]])[-1] == 0
+
+
+def test_growing_plume_still_groups():
+    """A plume whose box grows over the window is still one candidate."""
+    frames = [[[0.5, 0.5 - h, 0.5 + h, 0.5, 0.4]] for h in (0.02, 0.025, 0.03, 0.04, 0.05)]
+    assert _scores(frames)[-1] > 0.25
+
+
+def test_nms_keeps_small_box_inside_wide_one():
+    """A new small fire next to a large, more confident detection is not suppressed."""
+    boxes = np.array([[0.4, 0.4, 0.45, 0.45, 0.3], [0.0, 0.3, 0.95, 0.6, 0.6]])
+    assert len(nms(boxes)) == 2
