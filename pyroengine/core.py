@@ -132,9 +132,15 @@ class SystemController:
 
         This stops patrol, runs the server side focus optimization, then restarts patrol.
         """
+        if all(cam.get("type") == "static" for cam in self.camera_data.values()):
+            return
+
         now = datetime.now()
         if self.is_day and (self.last_autofocus is None or (now - self.last_autofocus).total_seconds() > 3600):
             logger.info("Hourly autofocus triggered after idle period")
+            # Stamp the attempt, not the success: a camera that fails is retried in an hour,
+            # not on every loop.
+            self.last_autofocus = now
 
             for ip, cam in self.camera_data.items():
                 if cam.get("type") != "static":
@@ -143,18 +149,22 @@ class SystemController:
                         continue
                     pose = poses[-1]
                     if self._safe_get_latest_image(ip, pose) is not None:
-                        # The camera answers, so the 2 min per-camera optimization timeout
+                        # The camera answers, so the 5 min per-camera optimization timeout
                         # must not read as a dead engine.
                         self._write_heartbeat()
                         try:
                             self.camera_api_client.stop_patrol(ip)
                             time.sleep(0.5)
-                            self.camera_api_client.run_focus_optimization(ip)
+                            # A focus run can last more than the client's default 120 s.
+                            self.camera_api_client.run_focus_optimization(ip, request_timeout=300)
                             logger.info("[%s] Autofocus completed", ip)
-                            self.camera_api_client.start_patrol(ip)
-                            self.last_autofocus = now
                         except Exception:
                             logger.exception("[%s] Failed to run hourly focus finder", ip)
+                        finally:
+                            try:
+                                self.camera_api_client.start_patrol(ip)
+                            except Exception:
+                                logger.exception("[%s] Could not restart patrol after autofocus", ip)
 
     def _any_stream_active(self) -> bool:
         """
