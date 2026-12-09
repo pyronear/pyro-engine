@@ -15,8 +15,11 @@ apart would join one sequence. After an upload, the replay therefore waits until
 `--sequence-pause` seconds have passed before analyzing a frame captured more than
 `--sequence-gap` seconds after it, so the sequence closes as it would have live.
 
-Progress is saved after each frame and the replay resumes from it: it can run over several
-nights (`--stop-at`), from a cron. It only stops between events, never in the middle of one.
+Progress is kept per camera (`progress_<camera>.json` in `--cache`) and the replay resumes from
+it: it can run over several nights (`--stop-at`), from a cron. It only stops between events,
+never in the middle of one. Progress moves to a frame once nothing is left to send (no open
+event, no pending verdict, no upload to retry), so a replay that crashed or could not reach the
+API resumes from the start of the unfinished event: its frames already uploaded are sent again.
 
 Example, inside the engine container:
     python replay_folder_cam.py --until 2026-11-19T10:00:00Z --dry-run --limit 100 --interval 0
@@ -100,6 +103,11 @@ def save_progress(path: pathlib.Path, captured_at: datetime) -> None:
     tmp.replace(path)
 
 
+def progress_path(cache: pathlib.Path, camera: str) -> pathlib.Path:
+    """Progress file of a camera: each camera resumes from its own last frame."""
+    return cache / f"progress_{re.sub(r'[^A-Za-z0-9._-]', '_', camera)}.json"
+
+
 def next_occurrence(hhmm: str, now: datetime) -> datetime:
     """Next time it is hhmm (UTC) after now: 05:00 asked at 17:30 is tomorrow morning."""
     hour, minute = (int(part) for part in hhmm.split(":"))
@@ -141,6 +149,17 @@ class Replayer:
         """No event ongoing, waiting for a temporal verdict or waiting for upload."""
         state = self.engine._states.get(self.cam_id) or {}
         return not state.get("ongoing") and not state.get("temporal_events") and not self.engine._alerts
+
+    def _save_progress(self, captured_at: Optional[datetime], stopping: bool = False) -> None:
+        """Move the progress to captured_at once nothing captured before it is left to send.
+
+        When the replay stops for good (last frame, or an event that does not end), an open event
+        no longer holds the progress back: only uploads to retry do, so the next run sends them.
+        """
+        if self.progress_file is None or captured_at is None:
+            return
+        if self.idle() or (stopping and not self.engine._alerts):
+            save_progress(self.progress_file, captured_at)
 
     def _wait_for_sequence_end(self, captured_at: datetime) -> None:
         if self.last_upload_capture is None or captured_at - self.last_upload_capture <= self.sequence_gap:
@@ -207,6 +226,7 @@ class Replayer:
     ) -> bool:
         """Replay frames in order. Returns True when every frame was replayed."""
         extra = 0
+        last: Optional[datetime] = None
         for captured_at, path in frames:
             done_asked = (limit is not None and self.stats["analyzed"] >= limit) or (
                 stop_at is not None and self.utcnow() >= stop_at
@@ -217,13 +237,15 @@ class Replayer:
                     return False
                 if extra >= MAX_FRAMES_TO_FINISH_EVENT:
                     logger.warning("Stopping in the middle of an event before %s", captured_at.isoformat())
+                    self._save_progress(last, stopping=True)
                     return False
                 extra += 1
             self.process(captured_at, path)
-            if self.progress_file is not None:
-                save_progress(self.progress_file, captured_at)
+            last = captured_at
+            self._save_progress(captured_at)
         if self.send_alerts:
             self._upload()
+        self._save_progress(last, stopping=True)
         if not self.idle():
             logger.warning("Last frame replayed with an event still open: its last frames may not be sent")
         return True
@@ -249,7 +271,7 @@ def main(args: argparse.Namespace) -> int:
 
     cache = pathlib.Path(args.cache)
     cache.mkdir(parents=True, exist_ok=True)
-    progress_file = cache / "progress.json"
+    progress_file = progress_path(cache, args.camera)
     # One replay at a time: a cron run must not overlap one still going
     lock = (cache / "replay.lock").open("w")
     try:

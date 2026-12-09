@@ -141,6 +141,34 @@ def test_limit_waits_for_event_end_and_saves_progress(tmp_path):
     assert replay_folder.load_progress(progress) == times[3]
 
 
+def test_progress_file_per_camera(tmp_path):
+    first = replay_folder.progress_path(tmp_path, "192.168.1.10")
+    second = replay_folder.progress_path(tmp_path, "site/cam 02")
+    assert first == tmp_path / "progress_192.168.1.10.json"
+    assert second == tmp_path / "progress_site_cam_02.json"
+
+
+def test_progress_waits_for_failed_uploads(tmp_path):
+    # The API is down from the second frame on: the progress stays on the last frame fully sent
+    times = [T0 + timedelta(seconds=30 * i) for i in range(4)]
+    frames = [(ts, write_frame(tmp_path, ts)) for ts in times]
+    progress = tmp_path / "progress.json"
+    engine, clock = FakeEngine([0.0, 0.9, 0.0, 0.0]), FakeClock()
+    engine._process_alerts = lambda: None
+    assert make_replayer(engine, clock, progress_file=progress).run(frames)
+    assert replay_folder.load_progress(progress) == times[0]
+
+
+def test_progress_reaches_last_frame_of_an_open_event(tmp_path):
+    # Every frame was replayed and uploaded: the next run must not send the open event again
+    times = [T0, T0 + timedelta(seconds=30)]
+    frames = [(ts, write_frame(tmp_path, ts)) for ts in times]
+    progress = tmp_path / "progress.json"
+    engine, clock = FakeEngine([0.0, 0.9]), FakeClock()
+    assert make_replayer(engine, clock, progress_file=progress).run(frames)
+    assert replay_folder.load_progress(progress) == times[1]
+
+
 def test_stop_at(tmp_path):
     frames = [(T0, write_frame(tmp_path, T0))]
     engine, clock = FakeEngine([]), FakeClock()
