@@ -4,6 +4,7 @@ import shutil
 
 import numpy as np
 import pytest
+from PIL import Image
 
 # Canonical import — Classifier lives in pyro_predictor
 from pyro_predictor import Classifier
@@ -114,3 +115,19 @@ def test_default_format_follows_architecture(tmp_path, monkeypatch, machine, exp
 
     assert model.format == expected
     assert download.call_args.kwargs["filename"] == f"{expected}_cpu.tar.gz"
+
+
+def test_classifier_keeps_wide_detection():
+    """A detection wider than 40% of the image is kept: a big fire must still be reported."""
+
+    class FakeSession:
+        def run(self, _outputs, _inputs):
+            # One box in model pixel space (cx, cy, w, h, conf): 80% of the image wide.
+            return [np.array([[[512.0], [512.0], [820.0], [200.0], [0.9]]], dtype=np.float32)]
+
+    model = Classifier.__new__(Classifier)
+    model.format, model.imgsz, model.conf, model.ort_session = "onnx", 1024, 0.15, FakeSession()
+
+    out = model(Image.new("RGB", (1024, 1024)))
+    assert out.shape == (1, 5)
+    assert out[0, 2] - out[0, 0] > 0.75

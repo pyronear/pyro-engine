@@ -14,6 +14,9 @@ services:
       MEDIAMTX_SERVER_IP: ${MEDIAMTX_SERVER_IP}
       ENABLE_STUCK_DETECTOR: ${ENABLE_STUCK_DETECTOR:-true}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Testing only: never reboot a camera that looks frozen or does not move
+      ALLOW_STILL_CAMERA: ${ALLOW_STILL_CAMERA:-false}
+      FRAME_BUFFER_SIZE: ${FRAME_BUFFER_SIZE:-16}
     volumes:
       - ./data:/usr/src/app/data
     read_only: true
@@ -69,7 +72,7 @@ services:
         max-file: "5"
 
 
-  # Optional: started only with COMPOSE_PROFILES=temporal (needs data/model_onnx.zip)
+  # Optional: started only with COMPOSE_PROFILES=temporal (downloads its model on first start)
   pyro-temporal-api:
     profiles: ["temporal"]
     build:
@@ -77,7 +80,8 @@ services:
     image: pyronear/pyro-temporal-api:${PYRO_ENGINE_VERSION:-latest}
     container_name: pyro-temporal-api
     environment:
-      TEMPORAL_MODEL_PATH: ${TEMPORAL_MODEL_PATH:-data/model_onnx.zip}
+      # Empty: the pinned release, downloaded to data/temporal_models. Set it to load a custom package.
+      TEMPORAL_MODEL_PATH: ${TEMPORAL_MODEL_PATH:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./data:/usr/src/app/data
