@@ -90,10 +90,13 @@ def test_focus_finder_failure_waits_an_hour(mock_client_class, mock_engine, mock
     mock_client.run_focus_optimization.side_effect = RuntimeError("focus failed")
     controller = SystemController(mock_engine, mock_camera_data, "http://fake.url")
     controller.is_day = True
+    mock_client.start_patrol.reset_mock()
 
     controller.focus_finder()
     controller.focus_finder()
     assert mock_client.run_focus_optimization.call_count == 1
+    # Patrol comes back even though the focus run failed.
+    assert mock_client.start_patrol.call_count == mock_client.stop_patrol.call_count == 1
 
     controller.last_autofocus -= timedelta(hours=2)
     controller.focus_finder()

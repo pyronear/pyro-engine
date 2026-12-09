@@ -149,17 +149,22 @@ class SystemController:
                         continue
                     pose = poses[-1]
                     if self._safe_get_latest_image(ip, pose) is not None:
-                        # The camera answers, so the 2 min per-camera optimization timeout
+                        # The camera answers, so the 5 min per-camera optimization timeout
                         # must not read as a dead engine.
                         self._write_heartbeat()
                         try:
                             self.camera_api_client.stop_patrol(ip)
                             time.sleep(0.5)
-                            self.camera_api_client.run_focus_optimization(ip)
+                            # A focus run can last more than the client's default 120 s.
+                            self.camera_api_client.run_focus_optimization(ip, request_timeout=300)
                             logger.info("[%s] Autofocus completed", ip)
-                            self.camera_api_client.start_patrol(ip)
                         except Exception:
                             logger.exception("[%s] Failed to run hourly focus finder", ip)
+                        finally:
+                            try:
+                                self.camera_api_client.start_patrol(ip)
+                            except Exception:
+                                logger.exception("[%s] Could not restart patrol after autofocus", ip)
 
     def _any_stream_active(self) -> bool:
         """
