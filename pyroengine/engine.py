@@ -127,7 +127,6 @@ class Engine(Predictor):
         model_path: Optional[str] = None,
         conf_thresh: float = 0.35,
         model_conf_thresh: float = 0.05,
-        max_bbox_size: float = 0.4,
         api_url: Optional[str] = None,
         cam_creds: Optional[Dict[str, Dict[str, str]]] = None,
         nb_consecutive_frames: int = 5,
@@ -177,7 +176,6 @@ class Engine(Predictor):
             model_path=model_path,
             conf_thresh=conf_thresh,
             model_conf_thresh=model_conf_thresh,
-            max_bbox_size=max_bbox_size,
             nb_consecutive_frames=nb_consecutive_frames,
             frame_size=frame_size,
             cam_ids=cam_ids,
@@ -640,8 +638,6 @@ class Engine(Predictor):
             else:
                 # Apply classifier post_process method for confidence filter and nms
                 preds = self.model.post_process(fake_pred, pad=(0, 0))
-                # Filter predictions larger than max_bbox_size
-                preds = preds[(preds[:, 2] - preds[:, 0]) < self.max_bbox_size, :]
                 preds = np.reshape(preds, (-1, 5))
 
         logger.debug("[%s] Raw predictions: %s", cam_key, preds)
@@ -853,8 +849,8 @@ class Engine(Predictor):
     ) -> np.ndarray:
         """Re-detect the top small boxes on a native REFINE_CROP crop of `frame`.
 
-        Each refined box is replaced by the best crop detection overlapping it (position and score), or
-        dropped when none does. Large boxes and boxes beyond REFINE_MAX_BOXES are kept unchanged. The
+        Each refined box is replaced by the crop detection with the best IoU against it (position and score),
+        or dropped when none overlaps it. Large boxes and boxes beyond REFINE_MAX_BOXES are kept unchanged. The
         result keeps the classifier's guarantees: no overlapping boxes, none on an occlusion mask, most
         confident first.
         """
@@ -875,10 +871,9 @@ class Engine(Predictor):
             mapped = crop_preds.copy()
             mapped[:, [0, 2]] = (left + crop_preds[:, [0, 2]] * (right - left)) / w
             mapped[:, [1, 3]] = (top + crop_preds[:, [1, 3]] * (bottom - top)) / h
-            overlap = (np.minimum(mapped[:, 2], box[2]) > np.maximum(mapped[:, 0], box[0])) & (
-                np.minimum(mapped[:, 3], box[3]) > np.maximum(mapped[:, 1], box[1])
-            )
-            best = mapped[overlap][mapped[overlap][:, 4].argmax()] if overlap.any() else None
+            # Closest crop detection, not the most confident: a neighbour that only touches the box must not win
+            ious = np.reshape(box_iou(mapped[:, :4], box[None, :4]), -1)
+            best = mapped[np.argmax(ious)] if ious.size and np.max(ious) > 0 else None
             logger.debug("Crop refine: %s -> %s", np.round(box, 3), None if best is None else np.round(best, 3))
             if best is not None:
                 out.append(best)
