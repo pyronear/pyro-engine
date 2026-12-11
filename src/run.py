@@ -90,6 +90,7 @@ def main(args):
         backup_folder=args.backup_dir,
         temporal_api_url=temporal_api_url,
         crop_refine=os.environ.get("CROP_REFINE", "").lower() in {"1", "true", "yes"},
+        temporal_native_frames=os.environ.get("TEMPORAL_NATIVE_FRAMES", "").lower() in {"1", "true", "yes"},
     )
 
     sys_controller = SystemController(

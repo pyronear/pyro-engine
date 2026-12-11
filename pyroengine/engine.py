@@ -33,6 +33,8 @@ MAX_UPLOAD_BBOXES = 5
 # Boxes sent to the temporal model, as pyro-api's temporal service detects them (confidence 0.1).
 # Its NMS at IoU 0.2 is not repeated: the classifier already drops every overlapping box.
 TEMPORAL_BOX_CONF = 0.1
+# Frame size limit of the temporal service (MAX_FRAME_BYTES): a larger native frame is scored resized.
+TEMPORAL_MAX_FRAME_BYTES = 4 * 1024 * 1024
 # Crop refinement: small boxes are re-detected on a native crop of the original frame, at the model input
 # size so the crop is not resized. Larger boxes are already well seen on the resized frame, and a box above
 # a third of the crop could be dropped by the model's max_bbox_size filter on the crop.
@@ -155,6 +157,7 @@ class Engine(Predictor):
         temporal_job_timeout: float = 120.0,
         temporal_min_score: float = 0.2,
         crop_refine: bool = False,
+        temporal_native_frames: bool = False,
         **kwargs: Any,  # ruff: ignore[any-type]
     ) -> None:
         cam_ids = list(cam_creds.keys()) if isinstance(cam_creds, dict) else None
@@ -173,6 +176,10 @@ class Engine(Predictor):
         self.temporal_job_timeout = temporal_job_timeout
         self.temporal_min_score = temporal_min_score
         self.crop_refine = crop_refine
+        # Score events on the camera frame at its native size instead of the resized one: the model cuts
+        # its patches from normalized boxes, so small or distant smoke keeps the detail the resize loses.
+        self.temporal_native_frames = temporal_native_frames
+
         # Set by the caller to send native crops: reads the JPEG of a region (left, top, right, bottom
         # in pixels, resized down to `width`) of a stored capture, None when it is no longer available.
         self.native_crop_reader: Optional[Callable[[str, str, Tuple[int, int, int, int], int], Optional[bytes]]] = None
@@ -253,6 +260,8 @@ class Engine(Predictor):
         state["temporal_events"] = []
         # Capture timestamps an event already took: the lead-up of the next event skips them.
         state["temporal_seen"] = deque(maxlen=state["last_predictions"].maxlen)
+        # Native JPEG of the frames in the detection window, by capture timestamp (temporal_native_frames).
+        state["native_jpegs"] = {}
 
     @staticmethod
     def _frame_id(cam_key: str, ts: str) -> str:
@@ -311,6 +320,8 @@ class Engine(Predictor):
                 self._update_event_crop_boxes(
                     cam_key, [b[:4] for b in bboxes], context_crop.full_w, context_crop.full_h
                 )
+            # Chosen once, before the duplicate check: a resubmitted frame keeps the same bytes under its id.
+            jpeg = state["native_jpegs"].get(ts, jpeg)
             if bboxes and jpeg is not None and len(window) < self.temporal_window and all(jpeg != f[1] for f in window):
                 boxes = np.round(preds[preds[:, 4] >= TEMPORAL_BOX_CONF, :5], 4).tolist()
                 # The service rejects degenerate boxes (rounded/clipped to zero width or height at the image edge)
@@ -659,6 +670,8 @@ class Engine(Predictor):
         extra_boxes = state["event_crop_boxes"] if state["ongoing"] else None
         context_crop = self._build_context_crop(original_frame, preds, extra_boxes)
         conf = self._update_states(context_crop, preds, cam_key, encoded_bytes=encoded_bytes)
+        self._keep_native_jpeg(state, original_frame, frame)
+
         # A frame the upload already shows at its native size has nothing more to send
         if frame_id is not None and self.native_crop_reader is not None and original_frame.width > frame.width:
             self._frame_refs[cam_key, state["last_predictions"][-1][3]] = (frame_id, *original_frame.size)
@@ -811,6 +824,25 @@ class Engine(Predictor):
         half = side / 2.0
         left, top, right, bottom = Engine._fit_box((cx - half, cy - half, cx + half, cy + half), img_w, img_h)
         return round(left), round(top), round(right), round(bottom)
+
+    def _keep_native_jpeg(self, state: Dict[str, Any], original_frame: Image.Image, frame: Image.Image) -> None:
+        """Keep the native-size JPEG of the frame just added to the detection window, for temporal scoring.
+
+        Only a frame the scoring window can take (one with tracked boxes, as in `_track_event`) on a camera
+        whose frame is larger than the resized one. Entries leave with their frame; an event window keeps its own bytes.
+        """
+        if self.temporal is None or not self.temporal_native_frames:
+            return
+        window = state["last_predictions"]
+        native = {e[3]: state["native_jpegs"][e[3]] for e in window if e[3] in state["native_jpegs"]}
+        state["native_jpegs"] = native
+        if original_frame.width <= frame.width or not window[-1][2]:
+            return
+        # ponytail: re-encodes the frame; pass the camera's own JPEG through from the camera API to avoid it
+        buf = io.BytesIO()
+        original_frame.convert("RGB").save(buf, format="JPEG", quality=self.jpeg_quality)
+        if buf.tell() <= TEMPORAL_MAX_FRAME_BYTES:
+            native[window[-1][3]] = buf.getvalue()
 
     @staticmethod
     def _native_window(bbox: list, img_w: int, img_h: int) -> Tuple[int, int, int, int]:

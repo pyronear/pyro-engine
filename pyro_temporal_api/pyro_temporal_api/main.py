@@ -57,7 +57,8 @@ MAX_BOXES_PER_FRAME = 50
 # same window one frame longer every round, so most slots were embedded on the previous job.
 # One entry is 1.5 KB (ViT-S); a pose contributes ~10 frames x tubes per job.
 EMBEDDING_CACHE_SIZE = 4096
-# Inference frames are a few hundred KB; anything larger is not an engine frame.
+# Resized inference frames are a few hundred KB, native ones (TEMPORAL_NATIVE_FRAMES) 1 to 2 MB; the engine
+# sends nothing larger (TEMPORAL_MAX_FRAME_BYTES in pyroengine/engine.py).
 MAX_FRAME_BYTES = 4 * 1024 * 1024
 
 
