@@ -133,6 +133,11 @@ scores the camera frame at its native size instead of the resized one, so the pa
 smoke keeps its detail. Uploads to the API are unchanged. The temporal service then decodes up to 10 native frames per
 job, which costs more RAM and CPU.
 
+Optional native crops: with `NATIVE_CROPS=true` in `.env`, each alert frame goes out with a 1280x720 region of the
+camera frame at its native resolution around each box (a larger region resized to 1280x720 when the box does not
+fit), read from the captures the camera API keeps. The API cuts its detection crops from them and keeps them for
+training. A frame sent after its capture left the camera API buffer (`FRAME_BUFFER_SIZE`) goes out without them.
+
 Optional temporal validation of alerts: with `COMPOSE_PROFILES=temporal` and `TEMPORAL_API_URL=http://localhost:8082`
 in `.env`, the stack also starts `pyro_temporal_api`. While an alert is ongoing, the engine sends the last frames and
 boxes of that camera pose to it every round and uploads each box with the smoke probability of the tube covering it
@@ -175,6 +180,26 @@ A `./data` directory is expected with at least:
 * `credentials.json`, see [Camera configuration ](#camera-configuration-and-backends) to understand how to fill it
 * optionally `model.onnx` to override weights from Hugging Face
 * optionally `config.json` to override model configuration
+
+### Saving frames on a USB key
+
+With `SAVE_CAPTURED_FRAMES=true` in `.env` (or `--save_detections_frames`), frames are saved in `/mnt/usb/frames` on
+the host, so they do not fill the SD card. Saving on the SD card instead is an explicit choice:
+`FRAMES_DIR=/usr/src/app/data/backup`. The engine never creates that folder: if the key is missing or fails, it keeps running and
+just does not save frames. Never create `/mnt/usb/frames` while the key is unplugged, or frames would land on the SD
+card. `BACKUP_SIZE_MB` caps the space used on the key, and 10% of it is always kept free, so a small key works
+with the default: the oldest days are deleted first, `save/` before `alerts/`. To set up the key
+(this erases it):
+
+```bash
+sudo mkfs.ext4 -m 0 -L pyro-usb /dev/sda1
+sudo mkdir -p /mnt/usb
+echo "UUID=$(sudo blkid -s UUID -o value /dev/sda1) /mnt/usb ext4 defaults,nofail,x-systemd.device-timeout=10s,x-systemd.automount 0 2" | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload && sudo systemctl start mnt-usb.automount
+sudo mkdir /mnt/usb/frames && findmnt -T /mnt/usb
+```
+
+`findmnt` must show `/dev/sda1` on `/mnt/usb`. The automount mounts the key again when it is plugged back in.
 
 ---
 
