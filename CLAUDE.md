@@ -92,13 +92,17 @@ The service is behind the compose profile `temporal` (`COMPOSE_PROFILES=temporal
 
 `SystemController.inference_loop` calls `_any_stream_active()` before and during every camera loop. If an active RTSP/SRT pipeline is detected (via `/stream/status`), the entire inference pass is skipped to avoid interfering with live streaming.
 
+### Live stream
+
+`/stream/start_stream/{ip}` sends one camera to MediaMTX over SRT (`core/config.py`, `services/stream.py`), re-encoded with libx264, or through the Python decode / mask / encode pipeline of `services/anonymizer_rtsp.py` when the camera has `"anonymizer": true`. The profile is `STREAM_PROFILE`, or `"stream_profile"` of the camera in `credentials.json`: `sub` (default) takes the camera sub stream as it is (640x360 on Reolink, 700 kb/s); `main` takes the main stream (4K HEVC), drops the frames before its first keyframe, scales it to 1080p and sends 1500 kb/s. `main` decodes with the HEVC hardware decoder of the Pi (`-hwaccel drm`, about one core for the whole chain on a Pi 5): the ARM image installs FFmpeg 7.1 from the Raspberry Pi archive for it (the 5.1 build of Debian 12 decodes flat green frames on 6.18 kernels), and the decoder devices are passed by `docker-compose.hevc.yml` (`COMPOSE_FILE=docker-compose.yml:docker-compose.hevc.yml`). The first main stream of a container decodes three frames to check the decoder (`hevc_decoder_works`): without the devices, with flat frames, or for a camera with a custom `rtsp_path` / `rtsp_channel` / `channel`, the sub stream is used. Changing the resolution of a Reolink main stream restarts the camera (30 to 45 s), so the profile never touches the camera settings.
+
 ### Night / day handling
 
 Day is determined by IR-channel analysis (`is_day_time(strategy="ir")`): if `max(R - G) == 0` the image is considered infrared/night. Night frames are not analyzed. Once every frame of an inference pass is a night frame, the main loop stops all patrols, sleeps for 1 hour, then re-checks before resuming inference.
 
 ### Environment Variables (`.env`)
 
-Key vars used at runtime: `LAT`, `LON`, `API_URL`, `API_TOKEN`, `CAM_USER`, `CAM_PWD`, `MEDIAMTX_SERVER_IP`, `ROUTER_IP`, `ROUTER_USER`, `ROUTER_PASSWORD`, `ENABLE_ROUTER_REBOOT`, `COMPOSE_PROFILES=temporal` + `TEMPORAL_API_URL` (e.g. `http://localhost:8082`; both unset = no temporal validation), `TEMPORAL_MODEL_PATH`, `LOG_LEVEL`.
+Key vars used at runtime: `LAT`, `LON`, `API_URL`, `API_TOKEN`, `CAM_USER`, `CAM_PWD`, `MEDIAMTX_SERVER_IP`, `SRT_LATENCY_MS` (SRT retransmission window of the live stream, default 250), `STREAM_PROFILE` (`sub` or `main`, see Live stream), `ROUTER_IP`, `ROUTER_USER`, `ROUTER_PASSWORD`, `ENABLE_ROUTER_REBOOT`, `COMPOSE_PROFILES=temporal` + `TEMPORAL_API_URL` (e.g. `http://localhost:8082`; both unset = no temporal validation), `TEMPORAL_MODEL_PATH`, `LOG_LEVEL`.
 
 ### Logging
 

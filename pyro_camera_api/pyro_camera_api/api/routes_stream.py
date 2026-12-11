@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from pyro_camera_api.camera.focus_manager import cancel_focus_and_wait
 from pyro_camera_api.camera.registry import FOCUS_CANCEL_EVENTS
-from pyro_camera_api.core.config import RAW_CONFIG, STREAMS
+from pyro_camera_api.core.config import FFMPEG_MAIN_PARAMS, RAW_CONFIG, STREAMS
 from pyro_camera_api.services.anonymizer_rtsp import EncoderWorker, RTSPDecoderWorker
 from pyro_camera_api.services.stream import (
     STREAM_LOCK,
@@ -23,6 +23,7 @@ from pyro_camera_api.services.stream import (
     get_processes,
     get_stores,
     get_workers,
+    hevc_decoder_works,
     is_pipeline_running,
     is_process_running,
     log_ffmpeg_output,
@@ -84,8 +85,14 @@ def start_stream(camera_ip: str, request: Request):
             stopped_cam = stop_any_running_stream(app)
             save_pre_stream_zoom(camera_ip)
             cfg_stream = STREAMS[camera_ip]
-            input_url: str = cfg_stream["input_url"]
+            use_main: bool = cfg_stream.get("profile") == "main"
+            if use_main and not hevc_decoder_works(cfg_stream["main_input_url"]):
+                # Decoding the 4K main stream in software does not hold real time on every Pi
+                logger.warning("[%s] No working HEVC hardware decoder, streaming the sub stream instead", camera_ip)
+                use_main = False
+            input_url: str = cfg_stream["main_input_url" if use_main else "input_url"]
             output_url: str = cfg_stream["output_url"]
+            profile = "main" if use_main else "sub"
 
             anonym_cfg = RAW_CONFIG.get(camera_ip, {})
             anonym_enabled: bool = bool(anonym_cfg.get("anonymizer", False))
@@ -94,8 +101,8 @@ def start_stream(camera_ip: str, request: Request):
             if anonym_enabled:
                 frames, boxes, anonym = get_stores(app)
 
-                width: int = int(cfg_stream.get("width", 640))
-                height: int = int(cfg_stream.get("height", 360))
+                width: int = int(cfg_stream.get("width", 1920 if use_main else 640))
+                height: int = int(cfg_stream.get("height", 1080 if use_main else 360))
                 fps: int = int(cfg_stream.get("fps", 10))
                 rtsp_transport: str = cfg_stream.get("rtsp_transport", "tcp")
 
@@ -111,7 +118,10 @@ def start_stream(camera_ip: str, request: Request):
                     fps=fps,
                     rtsp_transport=rtsp_transport,
                     store=frames,
+                    main=use_main,
                 )
+                # 1 s rate cap in both profiles, at the bitrate of the main profile when it is used
+                main_rate = str(FFMPEG_MAIN_PARAMS["bitrate"])
                 encoder = EncoderWorker(
                     frame_store=frames,
                     box_store=boxes,
@@ -119,6 +129,9 @@ def start_stream(camera_ip: str, request: Request):
                     height=height,
                     srt_out=output_url,
                     target_fps=fps,
+                    bitrate=main_rate if use_main else "700k",
+                    maxrate=main_rate if use_main else "900k",
+                    bufsize=main_rate if use_main else "800k",
                 )
 
                 workers[camera_ip] = Pipeline(decoder=decoder, encoder=encoder)
@@ -130,10 +143,11 @@ def start_stream(camera_ip: str, request: Request):
                     "message": f"Stream started for {camera_ip}",
                     "previous_stream": stopped_cam or "None",
                     "mode": "anonymizer",
+                    "profile": profile,
                 }
 
             # restream mode
-            cmd = build_ffmpeg_restream_cmd(input_url=input_url, output_url=output_url)
+            cmd = build_ffmpeg_restream_cmd(input_url=input_url, output_url=output_url, main=use_main)
             logger.info("[%s] Starting ffmpeg restream to %s", camera_ip, output_url)
             logger.debug("[%s] ffmpeg command: %s", camera_ip, " ".join(redact_url(part) for part in cmd))
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -144,6 +158,7 @@ def start_stream(camera_ip: str, request: Request):
                 "message": f"Stream started for {camera_ip}",
                 "previous_stream": stopped_cam or "None",
                 "mode": "restream",
+                "profile": profile,
             }
         finally:
             FOCUS_CANCEL_EVENTS[camera_ip].clear()
