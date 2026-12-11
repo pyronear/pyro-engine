@@ -56,6 +56,9 @@ CONTEXT_MAX_SIDE = 1024
 CONTEXT_JPEG_QUALITY = 95
 # Padding applied around a bbox cluster for the final 224x224 detection crops.
 CROP_PADDING = 0.20
+# After a failed frame save (key unplugged, I/O error), wait this long before touching the backup folder again:
+# with the systemd automount each probe of a missing key can block for the device timeout (10 s).
+BACKUP_RETRY_PERIOD = 300
 # JPEG quality of the uploaded 224x224 detection crop: a bit lower when it was downscaled from a
 # larger region, a bit higher for small crops kept near native size (still without chroma subsampling).
 CROP_JPEG_QUALITY_LARGE = 90
@@ -102,6 +105,8 @@ class Engine(Predictor):
         day_time_strategy: strategy to define if it's daytime
         save_captured_frames: save all captured frames for debugging
         save_detections_frames: Save all locally detection frames locally
+        backup_folder: folder where saved frames go (default: <cache_folder>/backup). It is never created by
+            the engine: when missing (e.g. unmounted USB key), frames are not saved
         kwargs: keyword args of Classifier
 
     Examples:
@@ -126,11 +131,12 @@ class Engine(Predictor):
         frame_saving_period: Optional[int] = None,
         cache_size: int = 100,
         cache_folder: str = "data/",
-        backup_size: int = 30,
+        backup_size: int = 80000,
         jpeg_quality: int = 80,
         day_time_strategy: Optional[str] = None,
         save_captured_frames: Optional[bool] = False,
         save_detections_frames: Optional[bool] = False,
+        backup_folder: Optional[str] = None,
         send_last_image_period: int = 3600,  # 1H
         heartbeat_period: int = 60,  # 1 min
         last_bbox_mask_fetch_period: int = 3600,  # 1H
@@ -192,6 +198,10 @@ class Engine(Predictor):
 
         # Local backup
         self._backup_size = backup_size
+        self._backup_folder = Path(backup_folder) if backup_folder else Path(cache_folder) / "backup"
+        self._last_backup_clean = -3600.0
+        self._backup_unavailable = False  # already warned, do not log on every frame
+        self._backup_retry_at = 0.0  # time.monotonic() before which saving is skipped after a failure
 
         # Augment states with API-specific fields. Anchor the daily pose timestamp at
         # construction so a startup after noon does not trigger an immediate send;
@@ -1155,28 +1165,54 @@ class Engine(Predictor):
         """
         if img is None and encoded_bytes is None:
             return
+        if time.monotonic() < self._backup_retry_at:
+            return
         folder = "alerts" if is_alert else "save"
-        backup_cache = self._cache.joinpath(f"backup/{folder}/")
-        self._clean_local_backup(backup_cache)  # Dump old cache
-        backup_cache = backup_cache.joinpath(f"{time.strftime('%Y%m%d')}/{cam_id}")
-        backup_cache.mkdir(parents=True, exist_ok=True)
-        file = backup_cache.joinpath(f"{time.strftime('%Y%m%d-%H%M%S')}.jpg")
-        if encoded_bytes is not None:
-            file.write_bytes(encoded_bytes)
-        elif img is not None:
-            img.save(file)
+        try:
+            # The root is never created here, so an unmounted USB key does not fill the SD card
+            if not self._backup_folder.is_dir():
+                raise FileNotFoundError(f"backup folder {self._backup_folder} is missing")
+            backup_cache = self._backup_folder / folder
+            backup_cache.mkdir(exist_ok=True)
+            # Cleanup runs once per hour; the timestamp is set after it succeeds, so a failure
+            # (key unplugged) is retried with the next saved frame.
+            now = time.monotonic()
+            if now - self._last_backup_clean >= 3600:
+                self._clean_local_backup()
+                self._last_backup_clean = now
+            day_cache = backup_cache / time.strftime("%Y%m%d")
+            day_cache.mkdir(exist_ok=True)
+            cam_cache = day_cache / str(cam_id)
+            cam_cache.mkdir(exist_ok=True)
+            file = cam_cache / f"{time.strftime('%Y%m%d-%H%M%S')}.jpg"
+            # Write next to the target then rename, so a key unplugged mid-write never leaves a truncated jpg
+            tmp = file.with_suffix(".jpg.tmp")
+            if encoded_bytes is not None:
+                tmp.write_bytes(encoded_bytes)
+            elif img is not None:
+                img.save(tmp, format="JPEG")
+            tmp.replace(file)
+            self._backup_unavailable = False
+        except OSError as e:
+            if not self._backup_unavailable:
+                logger.warning("Frames are not saved, retrying every %d s: %s", BACKUP_RETRY_PERIOD, e)
+            self._backup_unavailable = True
+            self._backup_retry_at = time.monotonic() + BACKUP_RETRY_PERIOD
 
-    def _clean_local_backup(self, backup_cache: Path) -> None:
-        """Clean local backup when it's bigger than _backup_size MB
+    def _clean_local_backup(self) -> None:
+        """Delete the oldest days of the backup, save/ first then alerts/, while the filesystem holding
+        it is over _backup_size MB used or under 10% free.
 
-        Args:
-            backup_cache (Path): backup to clean
+        shutil.disk_usage is one statvfs call, so this never walks the key. Cleanup runs hourly, so the
+        10% free margin is the headroom for one hour of frames (a few hundred MB).
         """
-        backup_by_days = list(backup_cache.glob("*"))
-        backup_by_days.sort()
-        for folder in backup_by_days:
-            s = sum(f.stat().st_size for f in backup_cache.rglob("*") if f.is_file()) // 1024**2
-            if s > self._backup_size:
-                shutil.rmtree(folder)
-            else:
-                break
+
+        def over() -> bool:
+            usage = shutil.disk_usage(self._backup_folder)
+            return usage.free < usage.total // 10 or (usage.total - usage.free) // 1024**2 > self._backup_size
+
+        for folder in ("save", "alerts"):
+            for day in sorted((self._backup_folder / folder).glob("*")):
+                if not over():
+                    return
+                shutil.rmtree(day)
