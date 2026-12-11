@@ -97,6 +97,7 @@ def main(args):
         camera_data,
         args.pyro_camera_api_url,
         heartbeat_file=args.heartbeat_file,
+        native_crops=os.environ.get("NATIVE_CROPS", "").lower() in {"1", "true", "yes"},
     )
 
     sys_controller.main_loop(args.period, args.send_alerts)

@@ -110,6 +110,7 @@ services:
       CAM_PWD: ${CAM_PWD}
       TEMPORAL_API_URL: ${TEMPORAL_API_URL:-}
       CROP_REFINE: ${CROP_REFINE:-false}
+      NATIVE_CROPS: ${NATIVE_CROPS:-false}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./data:/usr/src/app/data

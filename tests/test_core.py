@@ -302,7 +302,7 @@ def test_night_frames_are_skipped_and_site_sleeps_only_when_all_are_night(mock_c
     # One camera in infrared: it is not analyzed, the other one keeps the site awake
     mock_client.get_latest_image.side_effect = [night_img, day_img]
     controller.inference_loop()
-    mock_engine.predict.assert_called_once_with(day_img, "192.168.1.2")
+    mock_engine.predict.assert_called_once_with(day_img, "192.168.1.2", frame_id=None)
     assert controller.is_day
 
     # Every camera at night: the site sleeps after NIGHT_PASSES_BEFORE_SLEEP passes, not one
