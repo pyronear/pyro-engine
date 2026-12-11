@@ -437,6 +437,15 @@ def test_native_frames_are_scored_and_resized_ones_uploaded(tmp_path, monkeypatc
     assert len(engine._states[CAM]["native_jpegs"]) == 1
 
 
+def test_untracked_detection_is_not_encoded_at_native_size(tmp_path):
+    engine = _engine(tmp_path, FakeTemporal(), frame_size=(36, 64), temporal_native_frames=True)
+    weak = PRED.copy()
+    weak[0, 4] = 0.15  # above TEMPORAL_BOX_CONF, but alone in the detection window
+    _fire(engine, pred=weak)
+    assert not engine._states[CAM]["last_predictions"][-1][2]
+    assert engine._states[CAM]["native_jpegs"] == {}
+
+
 def test_resized_frames_are_scored_without_the_flag(tmp_path):
     temporal = FakeTemporal([done((BOX, 0.9))])
     engine = _engine(tmp_path, temporal, frame_size=(36, 64))

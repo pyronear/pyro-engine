@@ -670,7 +670,7 @@ class Engine(Predictor):
         extra_boxes = state["event_crop_boxes"] if state["ongoing"] else None
         context_crop = self._build_context_crop(original_frame, preds, extra_boxes)
         conf = self._update_states(context_crop, preds, cam_key, encoded_bytes=encoded_bytes)
-        self._keep_native_jpeg(state, original_frame, frame, preds)
+        self._keep_native_jpeg(state, original_frame, frame)
 
         # A frame the upload already shows at its native size has nothing more to send
         if frame_id is not None and self.native_crop_reader is not None and original_frame.width > frame.width:
@@ -825,20 +825,18 @@ class Engine(Predictor):
         left, top, right, bottom = Engine._fit_box((cx - half, cy - half, cx + half, cy + half), img_w, img_h)
         return round(left), round(top), round(right), round(bottom)
 
-    def _keep_native_jpeg(
-        self, state: Dict[str, Any], original_frame: Image.Image, frame: Image.Image, preds: np.ndarray
-    ) -> None:
+    def _keep_native_jpeg(self, state: Dict[str, Any], original_frame: Image.Image, frame: Image.Image) -> None:
         """Keep the native-size JPEG of the frame just added to the detection window, for temporal scoring.
 
-        Only a frame the scoring window can take (a box from TEMPORAL_BOX_CONF) on a camera whose frame is
-        larger than the resized one. Entries leave with their frame; an event window keeps its own bytes.
+        Only a frame the scoring window can take (one with tracked boxes, as in `_track_event`) on a camera
+        whose frame is larger than the resized one. Entries leave with their frame; an event window keeps its own bytes.
         """
         if self.temporal is None or not self.temporal_native_frames:
             return
         window = state["last_predictions"]
         native = {e[3]: state["native_jpegs"][e[3]] for e in window if e[3] in state["native_jpegs"]}
         state["native_jpegs"] = native
-        if original_frame.width <= frame.width or not (np.reshape(preds, (-1, 5))[:, 4] >= TEMPORAL_BOX_CONF).any():
+        if original_frame.width <= frame.width or not window[-1][2]:
             return
         # ponytail: re-encodes the frame; pass the camera's own JPEG through from the camera API to avoid it
         buf = io.BytesIO()
