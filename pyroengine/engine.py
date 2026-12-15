@@ -652,10 +652,15 @@ class Engine(Predictor):
                             logger.warning(
                                 "[%s] Failed to fetch the reference image (pose %s): %s", cam_key, pose_id, e
                             )
+                        except Exception:  # the measure is optional: it must never stop detection
+                            logger.exception("[%s] Camera shift: could not update the reference", cam_key)
 
         bank = self.shift_banks.get(cam_key)
         if bank is not None:
-            bank.refresh(frame, datetime.now())
+            try:
+                bank.refresh(frame, datetime.now())
+            except Exception:  # the measure is optional: it must never stop detection
+                logger.exception("[%s] Camera shift: could not refresh the references", cam_key)
 
         # Inference with ONNX
         if fake_pred is None:
@@ -1157,12 +1162,17 @@ class Engine(Predictor):
             response.raise_for_status()
             anchor = Image.open(io.BytesIO(response.content))
             anchor.load()
+            bank = ReferenceBank(key, anchor)
         except (RequestException, OSError) as e:
             # The reference changed: the old bank would measure the shift from the wrong image
             self.shift_banks.pop(cam_key, None)
             logger.warning("[%s] Could not download the reference image: %s", cam_key, e)
             return
-        self.shift_banks[cam_key] = ReferenceBank(key, anchor)
+        except Exception:  # the measure is optional: it must never stop detection
+            self.shift_banks.pop(cam_key, None)
+            logger.exception("[%s] Camera shift: could not use the reference image", cam_key)
+            return
+        self.shift_banks[cam_key] = bank
         logger.info(
             "[%s] Camera shift measured from the reference image %s, rows below %.2f of the height",
             cam_key,
@@ -1175,7 +1185,11 @@ class Engine(Predictor):
         bank = self.shift_banks.get(cam_id)
         if bank is None:
             return None
-        shift = bank.measure(Image.open(io.BytesIO(jpeg_bytes)))
+        try:
+            shift = bank.measure(Image.open(io.BytesIO(jpeg_bytes)))
+        except Exception:  # the measure is optional: it must never block the alerts
+            logger.exception("[%s] Camera shift: measure failed", cam_id)
+            return None
         if shift is None or max(abs(shift[0]), abs(shift[1])) > 1:  # the API takes values in [-1, 1]
             logger.info("[%s] Camera shift: no reliable registration", cam_id)
             return None

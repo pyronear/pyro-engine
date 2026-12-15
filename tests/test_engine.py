@@ -901,3 +901,24 @@ def test_measure_shift_clamps_a_rounded_score(tmp_path):
     assert engine._measure_shift("cam", buf.getvalue()) == (0.0, 0.0, 1.0)
     engine.shift_banks["cam"].measure.return_value = (1.5, 0.0, 0.9)
     assert engine._measure_shift("cam", buf.getvalue()) is None
+
+
+def test_camera_shift_errors_never_stop_detection(tmp_path, mock_forest_image, monkeypatch):
+    engine, _, cam_id = _build_engine_with_pose_stub(tmp_path, datetime(2026, 5, 1, 9, 0, 0))
+    broken = MagicMock(
+        refresh=MagicMock(side_effect=RuntimeError("bug")), measure=MagicMock(side_effect=RuntimeError("bug"))
+    )
+    engine.shift_banks[cam_id] = broken
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 9, 0, 0))
+    broken.refresh.assert_called_once()
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 36)).save(buf, format="JPEG")
+    assert engine._measure_shift(cam_id, buf.getvalue()) is None
+
+    def broken_bank(key, anchor):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr("pyroengine.engine.ReferenceBank", broken_bank)
+    monkeypatch.setattr("pyroengine.engine.requests.get", lambda *_, **__: MagicMock(content=buf.getvalue()))
+    engine._update_shift_bank(cam_id, {"id": 1, "reference_image": "b", "reference_image_url": "url-b"})
+    assert cam_id not in engine.shift_banks
