@@ -6,6 +6,7 @@
 import io
 import logging
 import math
+import operator
 import shutil
 import time
 from collections import deque
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import requests
 from PIL import Image
 from pyro_predictor import Predictor
 from pyro_predictor.utils import box_iou, nms
@@ -22,6 +24,7 @@ from pyroclient import client
 from requests.exceptions import RequestException
 from requests.models import Response
 
+from pyroengine.registration import ReferenceBank
 from pyroengine.temporal_client import TemporalClient
 
 __all__ = ["ContextCrop", "Engine"]
@@ -116,6 +119,8 @@ class Engine(Predictor):
         save_detections_frames: Save all locally detection frames locally
         backup_folder: folder where saved frames go (default: <cache_folder>/backup). It is never created by
             the engine: when missing (e.g. unmounted USB key), frames are not saved
+        camera_shift: measure how much each pose moved since its occlusion masks were drawn and send it with
+            the alerts (shadow mode: the masks are not moved)
         kwargs: keyword args of Classifier
 
     Examples:
@@ -155,6 +160,7 @@ class Engine(Predictor):
         temporal_job_timeout: float = 120.0,
         temporal_min_score: float = 0.2,
         crop_refine: bool = False,
+        camera_shift: bool = False,
         **kwargs: Any,  # ruff: ignore[any-type]
     ) -> None:
         cam_ids = list(cam_creds.keys()) if isinstance(cam_creds, dict) else None
@@ -173,6 +179,9 @@ class Engine(Predictor):
         self.temporal_job_timeout = temporal_job_timeout
         self.temporal_min_score = temporal_min_score
         self.crop_refine = crop_refine
+        self.camera_shift = camera_shift
+        # cam_key -> anchor and recent references of the pose, to measure the camera shift
+        self.shift_banks: Dict[str, ReferenceBank] = {}
         # Set by the caller to send native crops: reads the JPEG of a region (left, top, right, bottom
         # in pixels, resized down to `width`) of a stored capture, None when it is no longer available.
         self.native_crop_reader: Optional[Callable[[str, str, Tuple[int, int, int, int], int], Optional[bytes]]] = None
@@ -630,10 +639,16 @@ class Engine(Predictor):
                             coords = tuple(float(c) for c in mask_str.split(","))
                             bbox_mask_dict[str(mask_entry["id"])] = coords
                         self.occlusion_masks[cam_key] = bbox_mask_dict
+                        if self.camera_shift:
+                            self._update_shift_bank(cam_key, masks_data)
                         logger.info("[%s] Downloaded %d occlusion masks", cam_key, len(bbox_mask_dict))
                         logger.debug("[%s] Occlusion masks: %s", cam_key, bbox_mask_dict)
                     except RequestException as e:
                         logger.warning("[%s] Failed to fetch occlusion masks (pose %s): %s", cam_key, pose_id, e)
+
+        bank = self.shift_banks.get(cam_key)
+        if bank is not None:
+            bank.refresh(frame, datetime.now())
 
         # Inference with ONNX
         if fake_pred is None:
@@ -1118,6 +1133,41 @@ class Engine(Predictor):
             existing = np.vstack([existing, box[None, :]])
         return out
 
+    def _update_shift_bank(self, cam_key: str, masks: List[Dict[str, Any]]) -> None:
+        """Start a new reference bank when the masks of the pose were (re)drawn on another image.
+
+        Masks can be drawn on different pose images; the shift is measured from the image of the newest one.
+        """
+        anchored = [m for m in masks if m.get("image") and m.get("image_url")]
+        if not anchored:
+            self.shift_banks.pop(cam_key, None)
+            return
+        newest = max(anchored, key=operator.itemgetter("created_at"))
+        if cam_key in self.shift_banks and self.shift_banks[cam_key].key == newest["image"]:
+            return
+        try:
+            response = requests.get(newest["image_url"], timeout=30)
+            response.raise_for_status()
+            anchor = Image.open(io.BytesIO(response.content))
+            anchor.load()
+        except (RequestException, OSError) as e:
+            logger.warning("[%s] Could not download the image the masks were drawn on: %s", cam_key, e)
+            return
+        self.shift_banks[cam_key] = ReferenceBank(newest["image"], anchor)
+        logger.info("[%s] Camera shift measured from the mask image %s", cam_key, newest["image"])
+
+    def _measure_shift(self, cam_id: str, jpeg_bytes: bytes) -> Optional[Tuple[float, float, float]]:
+        """Shift of an alert frame from the image the masks of its pose were drawn on, None when unknown"""
+        bank = self.shift_banks.get(cam_id)
+        if bank is None:
+            return None
+        shift = bank.measure(Image.open(io.BytesIO(jpeg_bytes)))
+        if shift is None or max(abs(v) for v in shift) > 1:  # the API takes values in [-1, 1]
+            logger.info("[%s] Camera shift: no reliable registration", cam_id)
+            return None
+        logger.info("[%s] Camera shift: dx %.4f dy %.4f (score %.2f)", cam_id, *shift)
+        return shift
+
     def _stage_alert(
         self,
         context_crop: Optional[ContextCrop],
@@ -1176,6 +1226,8 @@ class Engine(Predictor):
                     _, pose_id = self.cam_creds[cam_id]
                     ip = cam_id.split("_")[0]
                     native = frame_info.get("native")
+                    if "shift" not in frame_info:  # measured once, the upload may be retried
+                        frame_info["shift"] = self._measure_shift(cam_id, jpeg_bytes)
                     response = self.api_client[ip].create_detection(
                         jpeg_bytes,
                         bboxes,
@@ -1185,6 +1237,7 @@ class Engine(Predictor):
                         temporal_model_scores=frame_info.get("temporal_scores"),
                         native_crops=native[0] if native else None,
                         native_crop_windows=native[1] if native else None,
+                        shift=frame_info["shift"],
                     )
 
                     if response.status_code >= 500 or response.status_code in RETRYABLE_STATUS:

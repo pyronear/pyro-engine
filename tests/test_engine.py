@@ -820,3 +820,44 @@ def test_engine_occlusion(tmpdir_factory, mock_wildfire_stream, mock_wildfire_im
 
         # Predictions are filtered by the occlusion mask, so no wildfire is detected
         assert engine._states["dummy_cam"]["ongoing"] is False
+
+
+def test_process_alerts_sends_camera_shift(tmp_path):
+    """The shift is measured once per alert frame and sent with it; None without a reference bank."""
+    engine, fake_client, cam_id = _build_engine_with_fake_client(tmp_path)
+    _stage_dummy_alert(engine, cam_id)
+    engine._process_alerts()
+    assert fake_client.create_detection.call_args.kwargs["shift"] is None
+
+    bank = MagicMock()
+    bank.measure.return_value = (0.01, -0.002, 0.8)
+    engine.shift_banks[cam_id] = bank
+    _stage_dummy_alert(engine, cam_id)
+    engine._process_alerts()
+    assert fake_client.create_detection.call_args.kwargs["shift"] == (0.01, -0.002, 0.8)
+    assert bank.measure.call_count == 1
+
+
+def test_update_shift_bank_follows_the_newest_mask_image(tmp_path, monkeypatch):
+    engine = Engine(cache_folder=str(tmp_path))
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 360)).save(buf, format="JPEG")
+    fetched = []
+
+    def fake_get(url, timeout=None):
+        fetched.append(url)
+        return MagicMock(content=buf.getvalue())
+
+    monkeypatch.setattr("pyroengine.engine.requests.get", fake_get)
+    masks = [
+        {"id": 1, "image": "a", "image_url": "url-a", "created_at": "2026-01-01T00:00:00"},
+        {"id": 2, "image": "b", "image_url": "url-b", "created_at": "2026-02-01T00:00:00"},
+        {"id": 3, "image": None, "image_url": None, "created_at": "2026-03-01T00:00:00"},
+    ]
+    engine._update_shift_bank("cam", masks)
+    assert engine.shift_banks["cam"].key == "b"
+    engine._update_shift_bank("cam", masks)
+    assert fetched == ["url-b"]  # same image: the bank and its references are kept
+
+    engine._update_shift_bank("cam", masks[2:])
+    assert "cam" not in engine.shift_banks

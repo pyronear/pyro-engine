@@ -111,6 +111,7 @@ services:
       TEMPORAL_API_URL: ${TEMPORAL_API_URL:-}
       CROP_REFINE: ${CROP_REFINE:-false}
       NATIVE_CROPS: ${NATIVE_CROPS:-false}
+      CAMERA_SHIFT: ${CAMERA_SHIFT:-false}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./data:/usr/src/app/data
