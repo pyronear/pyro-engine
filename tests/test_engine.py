@@ -891,3 +891,13 @@ def test_predict_fetches_the_reference_image_only_with_camera_shift(tmp_path, mo
     engine._states[cam_id]["last_bbox_mask_fetch"] = None
     _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 9, 0, 0))
     assert updates == [(cam_id, {"id": 7, "reference_image": "ref", "reference_image_url": "url-ref"})]
+
+
+def test_measure_shift_clamps_a_rounded_score(tmp_path):
+    engine = Engine(cache_folder=str(tmp_path))
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 36)).save(buf, format="JPEG")
+    engine.shift_banks["cam"] = MagicMock(measure=MagicMock(return_value=(0.0, 0.0, 1.000000027762005)))
+    assert engine._measure_shift("cam", buf.getvalue()) == (0.0, 0.0, 1.0)
+    engine.shift_banks["cam"].measure.return_value = (1.5, 0.0, 0.9)
+    assert engine._measure_shift("cam", buf.getvalue()) is None

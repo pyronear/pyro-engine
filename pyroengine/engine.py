@@ -1176,9 +1176,11 @@ class Engine(Predictor):
         if bank is None:
             return None
         shift = bank.measure(Image.open(io.BytesIO(jpeg_bytes)))
-        if shift is None or max(abs(v) for v in shift) > 1:  # the API takes values in [-1, 1]
+        if shift is None or max(abs(shift[0]), abs(shift[1])) > 1:  # the API takes values in [-1, 1]
             logger.info("[%s] Camera shift: no reliable registration", cam_id)
             return None
+        # A correlation, can exceed 1 by rounding on an identical frame
+        shift = (shift[0], shift[1], min(shift[2], 1.0))
         logger.info("[%s] Camera shift: dx %.4f dy %.4f (score %.2f)", cam_id, *shift)
         return shift
 
