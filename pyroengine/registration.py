@@ -3,12 +3,12 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-"""Camera shift: offset of a pose's frames from the image its occlusion masks were drawn on.
+"""Camera shift: offset of a pose's frames from its reference image (the first image the API received for it).
 
 A PTZ camera does not come back exactly to its preset, and drifts over time. Frames are registered
 (translation only) on the terrain and the skyline, the sky above being left out since clouds move. The
-skyline is found once per pose, on the anchor, and the same rows are used for every frame of the pose. The image
-the masks were drawn on (the anchor) does not match every frame: night, low sun and seasons change the
+skyline is found once per pose, on the anchor, and the same rows are used for every frame of the pose. The
+reference image (the anchor) does not match every frame: night, low sun and seasons change the
 scene. A bank keeps, in RAM, one recent patrol frame per 6 h slot of the day, each linked back to the
 anchor, and a frame is measured on the reference it matches best.
 """
@@ -128,8 +128,8 @@ class ReferenceBank:
     """The anchor and one recent patrol frame per 6 h slot of one pose, kept in RAM.
 
     Args:
-        key: bucket key of the anchor, to tell when the masks were redrawn on another image
-        anchor: the image the occlusion masks were drawn on
+        key: bucket key of the anchor, to tell when the reference image of the pose changed
+        anchor: the reference image of the pose
     """
 
     def __init__(self, key: str, anchor: Image.Image) -> None:

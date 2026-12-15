@@ -6,7 +6,6 @@
 import io
 import logging
 import math
-import operator
 import shutil
 import time
 from collections import deque
@@ -119,8 +118,8 @@ class Engine(Predictor):
         save_detections_frames: Save all locally detection frames locally
         backup_folder: folder where saved frames go (default: <cache_folder>/backup). It is never created by
             the engine: when missing (e.g. unmounted USB key), frames are not saved
-        camera_shift: measure how much each pose moved since its occlusion masks were drawn and send it with
-            the alerts (shadow mode: the masks are not moved)
+        camera_shift: measure how much each pose moved from its reference image and send it with the alerts
+            (shadow mode: the masks are not moved)
         kwargs: keyword args of Classifier
 
     Examples:
@@ -639,12 +638,20 @@ class Engine(Predictor):
                             coords = tuple(float(c) for c in mask_str.split(","))
                             bbox_mask_dict[str(mask_entry["id"])] = coords
                         self.occlusion_masks[cam_key] = bbox_mask_dict
-                        if self.camera_shift:
-                            self._update_shift_bank(cam_key, masks_data)
                         logger.info("[%s] Downloaded %d occlusion masks", cam_key, len(bbox_mask_dict))
                         logger.debug("[%s] Occlusion masks: %s", cam_key, bbox_mask_dict)
                     except RequestException as e:
                         logger.warning("[%s] Failed to fetch occlusion masks (pose %s): %s", cam_key, pose_id, e)
+                    if self.camera_shift:
+                        try:
+                            response = self.api_client[ip].get_current_poses()
+                            response.raise_for_status()
+                            pose = next((p for p in response.json() if p["id"] == pose_id), None)
+                            self._update_shift_bank(cam_key, pose)
+                        except RequestException as e:
+                            logger.warning(
+                                "[%s] Failed to fetch the reference image (pose %s): %s", cam_key, pose_id, e
+                            )
 
         bank = self.shift_banks.get(cam_key)
         if bank is not None:
@@ -1133,38 +1140,38 @@ class Engine(Predictor):
             existing = np.vstack([existing, box[None, :]])
         return out
 
-    def _update_shift_bank(self, cam_key: str, masks: List[Dict[str, Any]]) -> None:
-        """Start a new reference bank when the masks of the pose were (re)drawn on another image.
+    def _update_shift_bank(self, cam_key: str, pose: Optional[Dict[str, Any]]) -> None:
+        """Start a reference bank from the reference image of the pose, or a new one when it changed.
 
-        Masks can be drawn on different pose images; the shift is measured from the image of the newest one.
+        The API sets it from the first daily pose image it receives: none before that.
         """
-        anchored = [m for m in masks if m.get("image") and m.get("image_url")]
-        if not anchored:
+        key = pose.get("reference_image") if pose else None
+        url = pose.get("reference_image_url") if pose else None
+        if not key or not url:
             self.shift_banks.pop(cam_key, None)
             return
-        newest = max(anchored, key=operator.itemgetter("created_at"))
-        if cam_key in self.shift_banks and self.shift_banks[cam_key].key == newest["image"]:
+        if cam_key in self.shift_banks and self.shift_banks[cam_key].key == key:
             return
         try:
-            response = requests.get(newest["image_url"], timeout=30)
+            response = requests.get(url, timeout=30)
             response.raise_for_status()
             anchor = Image.open(io.BytesIO(response.content))
             anchor.load()
         except (RequestException, OSError) as e:
-            # The masks moved to another image: the old bank would measure the shift from the wrong one
+            # The reference changed: the old bank would measure the shift from the wrong image
             self.shift_banks.pop(cam_key, None)
-            logger.warning("[%s] Could not download the image the masks were drawn on: %s", cam_key, e)
+            logger.warning("[%s] Could not download the reference image: %s", cam_key, e)
             return
-        self.shift_banks[cam_key] = ReferenceBank(newest["image"], anchor)
+        self.shift_banks[cam_key] = ReferenceBank(key, anchor)
         logger.info(
-            "[%s] Camera shift measured from the mask image %s, rows below %.2f of the height",
+            "[%s] Camera shift measured from the reference image %s, rows below %.2f of the height",
             cam_key,
-            newest["image"],
+            key,
             self.shift_banks[cam_key].top,
         )
 
     def _measure_shift(self, cam_id: str, jpeg_bytes: bytes) -> Optional[Tuple[float, float, float]]:
-        """Shift of an alert frame from the image the masks of its pose were drawn on, None when unknown"""
+        """Shift of an alert frame from the reference image of its pose, None when unknown"""
         bank = self.shift_banks.get(cam_id)
         if bank is None:
             return None

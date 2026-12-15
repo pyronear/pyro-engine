@@ -133,10 +133,10 @@ camera frame at its native resolution around each box (a larger region resized t
 fit), read from the captures the camera API keeps. The API cuts its detection crops from them and keeps them for
 training. A frame sent after its capture left the camera API buffer (`FRAME_BUFFER_SIZE`) goes out without them.
 
-Optional camera shift: with `CAMERA_SHIFT=true` in `.env`, the engine measures how much each pose moved since its
-occlusion masks were drawn and sends it with the alerts (`shift_x`, `shift_y`, `shift_score`). It keeps in RAM the
-image the masks were drawn on and one recent frame per 6 h slot of the day (about 0.6 MB per pose). The masks are
-not moved yet: this only collects the measures. Masks drawn before pyro-api kept their image have no shift.
+Optional camera shift: with `CAMERA_SHIFT=true` in `.env`, the engine measures how much each pose moved from
+its reference image (the first daily pose image pyro-api received) and sends it with the alerts (`shift_x`, `shift_y`,
+`shift_score`). It keeps in RAM the reference image and one recent frame per 6 h slot of the day (about 0.6 MB per
+pose). The masks are not moved yet: this only collects the measures. A pose has no shift until its first daily image.
 Frames are registered below the skyline found once per pose by a sky segmentation model downloaded from Hugging
 Face (`pyronear/skyseg`); when it cannot be downloaded, the rows below 45 % of the height are used.
 
