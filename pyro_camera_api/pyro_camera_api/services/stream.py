@@ -16,6 +16,8 @@ from pyro_camera_api.camera.protocols import FocusControl
 from pyro_camera_api.camera.registry import CAMERA_REGISTRY
 from pyro_camera_api.core.config import FFMPEG_PARAMS
 from pyro_camera_api.services.anonymizer_rtsp import (
+    RESTART_PAUSE_S,
+    RTSP_TIMEOUT_US,
     AnonymizerWorker,
     BoxStore,
     EncoderWorker,
@@ -119,9 +121,9 @@ def get_workers(app: "FastAPI") -> dict[str, Pipeline]:
     return cast(dict[str, Pipeline], getattr(app.state, "stream_workers", {}))
 
 
-def get_processes(app: "FastAPI") -> dict[str, subprocess.Popen]:
-    """Return the mapping camera_id -> ffmpeg process from app.state."""
-    return cast(dict[str, subprocess.Popen], getattr(app.state, "stream_processes", {}))
+def get_processes(app: "FastAPI") -> dict[str, RestreamProcess]:
+    """Return the mapping camera_id -> ffmpeg restream from app.state."""
+    return cast(dict[str, RestreamProcess], getattr(app.state, "stream_processes", {}))
 
 
 def get_stores(app: "FastAPI") -> tuple[LastFrameStore, BoxStore, AnonymizerWorker]:
@@ -156,8 +158,8 @@ def is_pipeline_running(p: Optional[Pipeline]) -> bool:
     return is_thread_alive(p.decoder) and is_thread_alive(p.encoder)
 
 
-def is_process_running(proc: Optional[subprocess.Popen]) -> bool:
-    """Return True if an ffmpeg process is still running."""
+def is_process_running(proc: Optional[RestreamProcess]) -> bool:
+    """Return True if an ffmpeg restream is still running."""
     return bool(proc and proc.poll() is None)
 
 
@@ -168,7 +170,53 @@ def log_ffmpeg_output(proc: subprocess.Popen, camera_id: str) -> None:
     for line in iter(proc.stderr.readline, b""):
         if not line:
             break
-        logger.debug("[ffmpeg %s] %s", camera_id, line.decode(errors="ignore").rstrip())
+        logger.warning("[ffmpeg %s] %s", camera_id, line.decode(errors="ignore").rstrip())
+
+
+class RestreamProcess:
+    """An ffmpeg restream relaunched whenever it exits, until terminate() is called.
+
+    It answers the Popen calls of the stop paths (poll, terminate, wait, kill), so they treat it
+    as the single ffmpeg process it replaces.
+    """
+
+    def __init__(self, cmd: list[str], camera_id: str) -> None:
+        self._cmd = cmd
+        self._camera_id = camera_id
+        self._stop = threading.Event()
+        self._proc: Optional[subprocess.Popen] = None
+        self._thread = threading.Thread(target=self._run, name="restream", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            proc = self._proc = subprocess.Popen(self._cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if self._stop.is_set():
+                # terminate() ran between the loop check and Popen and missed this process
+                proc.terminate()
+            log_ffmpeg_output(proc, self._camera_id)  # returns once ffmpeg has exited
+            proc.wait()
+            if not self._stop.wait(RESTART_PAUSE_S):
+                logger.warning("[%s] ffmpeg restream ended, restarting", self._camera_id)
+
+    def poll(self) -> Optional[int]:
+        return None if self._thread.is_alive() else 0
+
+    def terminate(self) -> None:
+        self._stop.set()
+        proc = self._proc
+        if proc:
+            proc.terminate()
+
+    def wait(self, timeout: Optional[float] = None) -> None:
+        self._thread.join(timeout)
+        if self._thread.is_alive():
+            raise subprocess.TimeoutExpired(self._cmd, timeout or 0)
+
+    def kill(self) -> None:
+        proc = self._proc
+        if proc:
+            proc.kill()
 
 
 def build_ffmpeg_restream_cmd(input_url: str, output_url: str) -> list[str]:
@@ -189,6 +237,8 @@ def build_ffmpeg_restream_cmd(input_url: str, output_url: str) -> list[str]:
         cmd += ["-flags", "low_delay"]
 
     cmd += [
+        "-timeout",
+        str(RTSP_TIMEOUT_US),
         "-rtsp_transport",
         get("rtsp_transport", "tcp"),
         "-i",
@@ -249,7 +299,8 @@ def _stop_first_running_stream(app: Optional["FastAPI"]) -> Optional[str]:
 
     workers = get_workers(app)
     for camera_id, pipeline in list(workers.items()):
-        if is_pipeline_running(pipeline):
+        # Either thread: a pipeline with one dead worker still holds an ffmpeg to stop
+        if is_thread_alive(pipeline.decoder) or is_thread_alive(pipeline.encoder):
             try:
                 pipeline.encoder.stop()
             except Exception as exc:
