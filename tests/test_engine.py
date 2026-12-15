@@ -13,7 +13,7 @@ import onnx
 import pytest
 from dotenv import load_dotenv
 from PIL import Image
-from requests.exceptions import ReadTimeout
+from requests.exceptions import ReadTimeout, RequestException
 
 from pyroengine.engine import CONTEXT_MAX_SIDE, ContextCrop, Engine
 
@@ -860,4 +860,16 @@ def test_update_shift_bank_follows_the_newest_mask_image(tmp_path, monkeypatch):
     assert fetched == ["url-b"]  # same image: the bank and its references are kept
 
     engine._update_shift_bank("cam", masks[2:])
+    assert "cam" not in engine.shift_banks
+
+
+def test_update_shift_bank_drops_the_old_bank_when_the_new_image_is_unavailable(tmp_path, monkeypatch):
+    engine = Engine(cache_folder=str(tmp_path))
+    engine.shift_banks["cam"] = MagicMock(key="a")
+
+    def failing_get(url, timeout=None):
+        raise RequestException("unreachable")
+
+    monkeypatch.setattr("pyroengine.engine.requests.get", failing_get)
+    engine._update_shift_bank("cam", [{"id": 1, "image": "b", "image_url": "url-b", "created_at": "2026-02-01"}])
     assert "cam" not in engine.shift_banks

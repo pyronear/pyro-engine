@@ -52,7 +52,8 @@ def register(ref: Prepared, img: Prepared) -> Optional[Tuple[float, float, float
     if ref.grad.shape != img.grad.shape:
         return None
     window = cv2.createHanningWindow(ref.grad.shape[::-1], cv2.CV_32F)
-    (sx, sy), _ = cv2.phaseCorrelate(ref.grad, img.grad, window)
+    # Copies: with a window, phaseCorrelate can write into its inputs (sizes it needs no padding for)
+    (sx, sy), _ = cv2.phaseCorrelate(ref.grad.copy(), img.grad.copy(), window)
     warp = np.array([[1, 0, sx], [0, 1, sy]], dtype=np.float32)
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 300, 1e-6)
     try:

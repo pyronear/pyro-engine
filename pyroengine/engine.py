@@ -1151,6 +1151,8 @@ class Engine(Predictor):
             anchor = Image.open(io.BytesIO(response.content))
             anchor.load()
         except (RequestException, OSError) as e:
+            # The masks moved to another image: the old bank would measure the shift from the wrong one
+            self.shift_banks.pop(cam_key, None)
             logger.warning("[%s] Could not download the image the masks were drawn on: %s", cam_key, e)
             return
         self.shift_banks[cam_key] = ReferenceBank(newest["image"], anchor)

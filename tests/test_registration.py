@@ -68,3 +68,14 @@ def test_bank_ignores_frames_that_match_nothing():
     bank.refresh(other, datetime(2026, 12, 15, 12, 0))
     assert set(bank.refs) == {"anchor"}
     assert bank.measure(other) is None
+
+
+def test_register_leaves_cached_references_unchanged():
+    """A crop OpenCV needs no padding for (640x240) must not be modified by registration"""
+    frame = Image.fromarray(np.clip(_scene(), 0, 255).astype(np.uint8)).resize((1280, 872))
+    ref, img = prepare(frame), prepare(frame)
+    assert ref.grad.shape == (240, 640)
+    before = ref.grad.copy()
+    scores = [register(ref, img)[2] for _ in range(20)]
+    assert np.array_equal(ref.grad, before)
+    assert min(scores) > 0.99
