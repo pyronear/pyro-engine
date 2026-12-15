@@ -137,6 +137,8 @@ Optional camera shift: with `CAMERA_SHIFT=true` in `.env`, the engine measures h
 occlusion masks were drawn and sends it with the alerts (`shift_x`, `shift_y`, `shift_score`). It keeps in RAM the
 image the masks were drawn on and one recent frame per 6 h slot of the day (about 0.6 MB per pose). The masks are
 not moved yet: this only collects the measures. Masks drawn before pyro-api kept their image have no shift.
+Frames are registered below the skyline found once per pose by a sky segmentation model downloaded from Hugging
+Face (`pyronear/skyseg`); when it cannot be downloaded, the rows below 45 % of the height are used.
 
 Optional temporal validation of alerts: with `COMPOSE_PROFILES=temporal` and `TEMPORAL_API_URL=http://localhost:8082`
 in `.env`, the stack also starts `pyro_temporal_api`. While an alert is ongoing, the engine sends the last frames and

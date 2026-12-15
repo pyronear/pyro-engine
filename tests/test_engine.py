@@ -839,6 +839,7 @@ def test_process_alerts_sends_camera_shift(tmp_path):
 
 
 def test_update_shift_bank_follows_the_newest_mask_image(tmp_path, monkeypatch):
+    monkeypatch.setattr("pyroengine.registration.skyline_top", lambda _img: 0.45)
     engine = Engine(cache_folder=str(tmp_path))
     buf = io.BytesIO()
     Image.new("RGB", (640, 360)).save(buf, format="JPEG")

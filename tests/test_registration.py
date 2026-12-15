@@ -5,9 +5,16 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from pyroengine.registration import ReferenceBank, prepare, register
+from pyroengine import registration
+from pyroengine.registration import CROP_TOP, ReferenceBank, prepare, register, skyline_top
 
 W, H = 1280, 720
+
+
+@pytest.fixture
+def fixed_cut(monkeypatch):
+    """Banks without the sky model: no download"""
+    monkeypatch.setattr(registration, "skyline_top", lambda _img: CROP_TOP)
 
 
 def _scene(seed: int = 0) -> np.ndarray:
@@ -42,7 +49,7 @@ def test_register_rejects_frames_of_another_shape():
     assert register(prepare(_shifted(scene, 0, 0)), prepare(small)) is None
 
 
-def test_bank_chains_slot_references_to_the_anchor():
+def test_bank_chains_slot_references_to_the_anchor(fixed_cut):
     scene = _scene()
     bank = ReferenceBank("key", _shifted(scene, 0, 0))
     # A midday frame of a camera that moved by 8 px becomes the midday reference, linked to the anchor
@@ -62,7 +69,7 @@ def test_bank_chains_slot_references_to_the_anchor():
     assert shift[1] * H == pytest.approx(3, abs=0.5)
 
 
-def test_bank_ignores_frames_that_match_nothing():
+def test_bank_ignores_frames_that_match_nothing(fixed_cut):
     bank = ReferenceBank("key", _shifted(_scene(0), 0, 0))
     other = _shifted(_scene(1), 0, 0)
     bank.refresh(other, datetime(2026, 12, 15, 12, 0))
@@ -79,3 +86,22 @@ def test_register_leaves_cached_references_unchanged():
     scores = [register(ref, img)[2] for _ in range(20)]
     assert np.array_equal(ref.grad, before)
     assert min(scores) > 0.99
+
+
+def test_skyline_top_falls_back_to_the_fixed_cut_without_the_model(monkeypatch):
+    def unavailable(*_args, **_kwargs):
+        raise OSError("offline")
+
+    registration._sky_net.cache_clear()
+    monkeypatch.setattr(registration, "hf_hub_download", unavailable)
+    assert skyline_top(Image.new("RGB", (W, H))) == CROP_TOP
+    registration._sky_net.cache_clear()
+
+
+def test_skyline_top_cuts_above_the_skyline(mock_wildfire_image):
+    try:
+        registration._sky_net()
+    except (OSError, registration.EntryNotFoundError, registration.httpx.HTTPError) as e:
+        pytest.skip(f"sky model not available: {e}")
+    top = skyline_top(mock_wildfire_image)
+    assert 0 <= top <= registration.MAX_TOP

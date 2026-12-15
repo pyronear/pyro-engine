@@ -1156,7 +1156,12 @@ class Engine(Predictor):
             logger.warning("[%s] Could not download the image the masks were drawn on: %s", cam_key, e)
             return
         self.shift_banks[cam_key] = ReferenceBank(newest["image"], anchor)
-        logger.info("[%s] Camera shift measured from the mask image %s", cam_key, newest["image"])
+        logger.info(
+            "[%s] Camera shift measured from the mask image %s, rows below %.2f of the height",
+            cam_key,
+            newest["image"],
+            self.shift_banks[cam_key].top,
+        )
 
     def _measure_shift(self, cam_id: str, jpeg_bytes: bytes) -> Optional[Tuple[float, float, float]]:
         """Shift of an alert frame from the image the masks of its pose were drawn on, None when unknown"""
