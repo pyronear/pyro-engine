@@ -12,12 +12,12 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
 from pyro_predictor import Predictor
-from pyro_predictor.utils import box_iou
+from pyro_predictor.utils import box_iou, nms
 from pyroclient import client
 from requests.exceptions import RequestException
 from requests.models import Response
@@ -33,6 +33,23 @@ MAX_UPLOAD_BBOXES = 5
 # Boxes sent to the temporal model, as pyro-api's temporal service detects them (confidence 0.1).
 # Its NMS at IoU 0.2 is not repeated: the classifier already drops every overlapping box.
 TEMPORAL_BOX_CONF = 0.1
+# Frame size limit of the temporal service (MAX_FRAME_BYTES): a larger native frame is scored resized.
+TEMPORAL_MAX_FRAME_BYTES = 4 * 1024 * 1024
+# Crop refinement: small boxes are re-detected on a native crop of the original frame, at the model input
+# size so the crop is not resized. Larger boxes are already well seen on the resized frame, and a box above
+# a third of the crop could be dropped by the model's max_bbox_size filter on the crop.
+REFINE_CROP = 1024
+REFINE_MAX_BOX = REFINE_CROP / 3
+REFINE_MAX_BOXES = 5  # ~0.5 s per crop on a Raspberry Pi 5
+
+# Native crops sent to the API (NATIVE_CROPS): one region of the stored capture per box, in the format of
+# the uploaded frame, so the same model can be trained on both. A box that does not fit gets a larger
+# 16:9 region, resized down to this size.
+NATIVE_CROP_SIZE = (1280, 720)
+# pyroclient refuses a detection with a larger native crop, so the whole frame would be dropped.
+MAX_NATIVE_CROP_BYTES = 1024 * 1024
+# Captures whose id is remembered: far more than the camera API keeps (FRAME_BUFFER_SIZE, 16 per pose)
+MAX_FRAME_REFS = 1024
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +67,9 @@ CONTEXT_MAX_SIDE = 1024
 CONTEXT_JPEG_QUALITY = 95
 # Padding applied around a bbox cluster for the final 224x224 detection crops.
 CROP_PADDING = 0.20
+# After a failed frame save (key unplugged, I/O error), wait this long before touching the backup folder again:
+# with the systemd automount each probe of a missing key can block for the device timeout (10 s).
+BACKUP_RETRY_PERIOD = 300
 # JPEG quality of the uploaded 224x224 detection crop: a bit lower when it was downscaled from a
 # larger region, a bit higher for small crops kept near native size (still without chroma subsampling).
 CROP_JPEG_QUALITY_LARGE = 90
@@ -96,6 +116,8 @@ class Engine(Predictor):
         day_time_strategy: strategy to define if it's daytime
         save_captured_frames: save all captured frames for debugging
         save_detections_frames: Save all locally detection frames locally
+        backup_folder: folder where saved frames go (default: <cache_folder>/backup). It is never created by
+            the engine: when missing (e.g. unmounted USB key), frames are not saved
         kwargs: keyword args of Classifier
 
     Examples:
@@ -120,11 +142,12 @@ class Engine(Predictor):
         frame_saving_period: Optional[int] = None,
         cache_size: int = 100,
         cache_folder: str = "data/",
-        backup_size: int = 30,
+        backup_size: int = 80000,
         jpeg_quality: int = 80,
         day_time_strategy: Optional[str] = None,
         save_captured_frames: Optional[bool] = False,
         save_detections_frames: Optional[bool] = False,
+        backup_folder: Optional[str] = None,
         send_last_image_period: int = 3600,  # 1H
         heartbeat_period: int = 60,  # 1 min
         last_bbox_mask_fetch_period: int = 3600,  # 1H
@@ -133,6 +156,8 @@ class Engine(Predictor):
         temporal_min_frames: int = 4,
         temporal_job_timeout: float = 120.0,
         temporal_min_score: float = 0.2,
+        crop_refine: bool = False,
+        temporal_native_frames: bool = False,
         **kwargs: Any,  # ruff: ignore[any-type]
     ) -> None:
         cam_ids = list(cam_creds.keys()) if isinstance(cam_creds, dict) else None
@@ -150,6 +175,16 @@ class Engine(Predictor):
         self.temporal_min_frames = temporal_min_frames
         self.temporal_job_timeout = temporal_job_timeout
         self.temporal_min_score = temporal_min_score
+        self.crop_refine = crop_refine
+        # Score events on the camera frame at its native size instead of the resized one: the model cuts
+        # its patches from normalized boxes, so small or distant smoke keeps the detail the resize loses.
+        self.temporal_native_frames = temporal_native_frames
+
+        # Set by the caller to send native crops: reads the JPEG of a region (left, top, right, bottom
+        # in pixels, resized down to `width`) of a stored capture, None when it is no longer available.
+        self.native_crop_reader: Optional[Callable[[str, str, Tuple[int, int, int, int], int], Optional[bytes]]] = None
+        # (cam_key, capture timestamp) -> (frame id, native width, native height)
+        self._frame_refs: Dict[Tuple[str, str], Tuple[str, int, int]] = {}
         super().__init__(
             model_path=model_path,
             conf_thresh=conf_thresh,
@@ -184,6 +219,10 @@ class Engine(Predictor):
 
         # Local backup
         self._backup_size = backup_size
+        self._backup_folder = Path(backup_folder) if backup_folder else Path(cache_folder) / "backup"
+        self._last_backup_clean = -3600.0
+        self._backup_unavailable = False  # already warned, do not log on every frame
+        self._backup_retry_at = 0.0  # time.monotonic() before which saving is skipped after a failure
 
         # Augment states with API-specific fields. Anchor the daily pose timestamp at
         # construction so a startup after noon does not trigger an immediate send;
@@ -221,6 +260,8 @@ class Engine(Predictor):
         state["temporal_events"] = []
         # Capture timestamps an event already took: the lead-up of the next event skips them.
         state["temporal_seen"] = deque(maxlen=state["last_predictions"].maxlen)
+        # Native JPEG of the frames in the detection window, by capture timestamp (temporal_native_frames).
+        state["native_jpegs"] = {}
 
     @staticmethod
     def _frame_id(cam_key: str, ts: str) -> str:
@@ -279,6 +320,8 @@ class Engine(Predictor):
                 self._update_event_crop_boxes(
                     cam_key, [b[:4] for b in bboxes], context_crop.full_w, context_crop.full_h
                 )
+            # Chosen once, before the duplicate check: a resubmitted frame keeps the same bytes under its id.
+            jpeg = state["native_jpegs"].get(ts, jpeg)
             if bboxes and jpeg is not None and len(window) < self.temporal_window and all(jpeg != f[1] for f in window):
                 boxes = np.round(preds[preds[:, 4] >= TEMPORAL_BOX_CONF, :5], 4).tolist()
                 # The service rejects degenerate boxes (rounded/clipped to zero width or height at the image edge)
@@ -513,6 +556,7 @@ class Engine(Predictor):
         cam_id: Optional[str] = None,
         occlusion_bboxes: Optional[Dict[Any, Any]] = None,  # ruff: ignore[unused-method-argument]
         fake_pred: Optional[np.ndarray] = None,
+        frame_id: Optional[str] = None,
     ) -> float:
         """Computes the confidence that the image contains wildfire cues
 
@@ -520,6 +564,7 @@ class Engine(Predictor):
             frame: a PIL image
             cam_id: the name of the camera that sent this image
             occlusion_bboxes: ignored — Engine manages occlusion masks internally via URL fetch
+            frame_id: id of this capture for `native_crop_reader`, to send native crops with its alerts
             fake_pred: replace model prediction by another one for evaluation purposes, need to be given in onnx format:
                 fake_pred = [[x1, x2]
                             [y1, y2]
@@ -606,6 +651,8 @@ class Engine(Predictor):
             bbox_mask_dict = self.occlusion_masks.get(cam_key, {})
             rgb_frame = frame if frame.mode == "RGB" else frame.convert("RGB")
             preds = self.model(rgb_frame, bbox_mask_dict)
+            if self.crop_refine and original_frame.width > frame.width:
+                preds = self._refine_on_crops(original_frame, preds, bbox_mask_dict)
         else:
             if fake_pred.size == 0:
                 preds = np.empty((0, 5))
@@ -623,6 +670,13 @@ class Engine(Predictor):
         extra_boxes = state["event_crop_boxes"] if state["ongoing"] else None
         context_crop = self._build_context_crop(original_frame, preds, extra_boxes)
         conf = self._update_states(context_crop, preds, cam_key, encoded_bytes=encoded_bytes)
+        self._keep_native_jpeg(state, original_frame, frame)
+
+        # A frame the upload already shows at its native size has nothing more to send
+        if frame_id is not None and self.native_crop_reader is not None and original_frame.width > frame.width:
+            self._frame_refs[cam_key, state["last_predictions"][-1][3]] = (frame_id, *original_frame.size)
+            while len(self._frame_refs) > MAX_FRAME_REFS:
+                del self._frame_refs[next(iter(self._frame_refs))]
 
         if self.save_captured_frames:
             self._local_backup(frame, cam_id, is_alert=False, encoded_bytes=encoded_bytes)
@@ -722,7 +776,8 @@ class Engine(Predictor):
                 if sent_bboxes and full_size is not None
                 else None
             )
-            self._stage_alert(crop_, cam_id, ts, sent_bboxes, jpeg_bytes, crop_boxes, scores)
+            native = self._read_native_crops(cam_key, cam_id, ts, sent_bboxes)
+            self._stage_alert(crop_, cam_id, ts, sent_bboxes, jpeg_bytes, crop_boxes, scores, native)
             frames[idx] = (
                 (None, preds_, bboxes, ts, True, None) if temporal else (crop_, preds_, bboxes, ts, True, jpeg_bytes)
             )
@@ -769,6 +824,110 @@ class Engine(Predictor):
         half = side / 2.0
         left, top, right, bottom = Engine._fit_box((cx - half, cy - half, cx + half, cy + half), img_w, img_h)
         return round(left), round(top), round(right), round(bottom)
+
+    def _keep_native_jpeg(self, state: Dict[str, Any], original_frame: Image.Image, frame: Image.Image) -> None:
+        """Keep the native-size JPEG of the frame just added to the detection window, for temporal scoring.
+
+        Only a frame the scoring window can take (one with tracked boxes, as in `_track_event`) on a camera
+        whose frame is larger than the resized one. Entries leave with their frame; an event window keeps its own bytes.
+        """
+        if self.temporal is None or not self.temporal_native_frames:
+            return
+        window = state["last_predictions"]
+        native = {e[3]: state["native_jpegs"][e[3]] for e in window if e[3] in state["native_jpegs"]}
+        state["native_jpegs"] = native
+        if original_frame.width <= frame.width or not window[-1][2]:
+            return
+        # ponytail: re-encodes the frame; pass the camera's own JPEG through from the camera API to avoid it
+        buf = io.BytesIO()
+        original_frame.convert("RGB").save(buf, format="JPEG", quality=self.jpeg_quality)
+        if buf.tell() <= TEMPORAL_MAX_FRAME_BYTES:
+            native[window[-1][3]] = buf.getvalue()
+
+    @staticmethod
+    def _native_window(bbox: list, img_w: int, img_h: int) -> Tuple[int, int, int, int]:
+        """Region of the frame (pixels) sent as the native crop of `bbox` (normalized coords).
+
+        NATIVE_CROP_SIZE centered on the box and shifted back inside the frame near an edge. It grows,
+        keeping its shape, until the box fits, and is clipped to the frame (so a frame of another
+        shape than 16:9 gives another shape for its largest boxes).
+        """
+        crop_w, crop_h = NATIVE_CROP_SIZE
+        x1, y1, x2, y2 = bbox[0] * img_w, bbox[1] * img_h, bbox[2] * img_w, bbox[3] * img_h
+        scale = max(1.0, (x2 - x1) / crop_w, (y2 - y1) / crop_h)
+        w, h = min(round(crop_w * scale), img_w), min(round(crop_h * scale), img_h)
+        left = max(0, min(round((x1 + x2 - w) / 2), img_w - w))
+        top = max(0, min(round((y1 + y2 - h) / 2), img_h - h))
+        return left, top, left + w, top + h
+
+    def _read_native_crops(
+        self, cam_key: str, cam_id: str, ts: str, bboxes: list
+    ) -> Optional[Tuple[List[bytes], List[Tuple[float, float, float, float]]]]:
+        """Native crop of each box of a frame with its position in the frame, read from the stored capture.
+
+        None when one of them cannot be read (the capture left the camera API buffer, a frame staged
+        long after its capture) or is too large: the API takes one per box or none.
+        """
+        ref = self._frame_refs.get((cam_key, ts))
+        if self.native_crop_reader is None or ref is None or not bboxes:
+            return None
+        frame_id, img_w, img_h = ref
+        read: Dict[Tuple[int, int, int, int], Optional[bytes]] = {}  # boxes close to each other share a region
+        crops, windows = [], []
+        for bbox in bboxes:
+            box = self._native_window(bbox, img_w, img_h)
+            if box not in read:
+                read[box] = self.native_crop_reader(cam_id, frame_id, box, NATIVE_CROP_SIZE[0])
+            crop = read[box]
+            if crop is None or len(crop) > MAX_NATIVE_CROP_BYTES:
+                logger.debug("[%s] No native crop for the frame from %s", cam_id, ts)
+                return None
+            crops.append(crop)
+            windows.append((box[0] / img_w, box[1] / img_h, box[2] / img_w, box[3] / img_h))
+        return crops, windows
+
+    def _refine_on_crops(
+        self, frame: Image.Image, preds: np.ndarray, occlusion_bboxes: Optional[Dict[Any, Any]] = None
+    ) -> np.ndarray:
+        """Re-detect the top small boxes on a native REFINE_CROP crop of `frame`.
+
+        Each refined box is replaced by the crop detection with the best IoU against it (position and score),
+        or dropped when none overlaps it. Large boxes and boxes beyond REFINE_MAX_BOXES are kept unchanged. The
+        result keeps the classifier's guarantees: no overlapping boxes, none on an occlusion mask, most
+        confident first.
+        """
+        w, h = frame.size
+        out = []
+        for i, box in enumerate(np.reshape(preds, (-1, 5))):
+            x1, y1, x2, y2 = box[0] * w, box[1] * h, box[2] * w, box[3] * h
+            if i >= REFINE_MAX_BOXES or max(x2 - x1, y2 - y1) > REFINE_MAX_BOX:
+                out.append(box)
+                continue
+            # Window centred on the box, shifted inside the frame
+            left = max(0, min(round((x1 + x2 - REFINE_CROP) / 2), w - REFINE_CROP))
+            top = max(0, min(round((y1 + y2 - REFINE_CROP) / 2), h - REFINE_CROP))
+            right, bottom = min(w, left + REFINE_CROP), min(h, top + REFINE_CROP)
+            crop = frame.crop((left, top, right, bottom))
+            crop_preds = np.reshape(self.model(crop if crop.mode == "RGB" else crop.convert("RGB")), (-1, 5))
+            # Back to normalized full-frame coordinates
+            mapped = crop_preds.copy()
+            mapped[:, [0, 2]] = (left + crop_preds[:, [0, 2]] * (right - left)) / w
+            mapped[:, [1, 3]] = (top + crop_preds[:, [1, 3]] * (bottom - top)) / h
+            # Closest crop detection, not the most confident: a neighbour that only touches the box must not win
+            ious = np.reshape(box_iou(mapped[:, :4], box[None, :4]), -1)
+            best = mapped[np.argmax(ious)] if ious.size and np.max(ious) > 0 else None
+            logger.debug("Crop refine: %s -> %s", np.round(box, 3), None if best is None else np.round(best, 3))
+            if best is not None:
+                out.append(best)
+        refined = np.reshape(np.array(out, dtype=np.float32), (-1, 5))
+        if not len(refined):
+            return refined
+        # Two nearby boxes can resolve to the same crop detection
+        refined = np.reshape(nms(refined), (-1, 5))[::-1]
+        if occlusion_bboxes:
+            masks = np.array([b[:4] for b in occlusion_bboxes.values()], dtype=refined.dtype)
+            refined = refined[box_iou(refined[:, :4], masks).max(axis=0) <= 0.1]
+        return refined
 
     def _build_context_crop(
         self, frame: Image.Image, preds: np.ndarray, extra_boxes: Optional[list] = None
@@ -1000,6 +1159,7 @@ class Engine(Predictor):
         jpeg_bytes: Optional[bytes] = None,
         crop_boxes: Optional[list] = None,
         temporal_scores: Optional[List[float]] = None,
+        native: Optional[Tuple[List[bytes], List[Tuple[float, float, float, float]]]] = None,
     ) -> None:
         # Store information in the queue
         self._alerts.append({
@@ -1012,6 +1172,7 @@ class Engine(Predictor):
             "jpeg_bytes": jpeg_bytes,
             "crop_boxes": crop_boxes,
             "temporal_scores": temporal_scores,  # one per bbox, None when no device score is sent
+            "native": native,  # native crops and their windows, one per bbox, None when not sent
         })
 
     def _process_alerts(self) -> None:
@@ -1046,6 +1207,7 @@ class Engine(Predictor):
                     )
                     _, pose_id = self.cam_creds[cam_id]
                     ip = cam_id.split("_")[0]
+                    native = frame_info.get("native")
                     response = self.api_client[ip].create_detection(
                         jpeg_bytes,
                         bboxes,
@@ -1053,6 +1215,8 @@ class Engine(Predictor):
                         crops=crops,
                         recorded_at=frame_info["ts"],
                         temporal_model_scores=frame_info.get("temporal_scores"),
+                        native_crops=native[0] if native else None,
+                        native_crop_windows=native[1] if native else None,
                     )
 
                     if response.status_code >= 500 or response.status_code in RETRYABLE_STATUS:
@@ -1102,28 +1266,54 @@ class Engine(Predictor):
         """
         if img is None and encoded_bytes is None:
             return
+        if time.monotonic() < self._backup_retry_at:
+            return
         folder = "alerts" if is_alert else "save"
-        backup_cache = self._cache.joinpath(f"backup/{folder}/")
-        self._clean_local_backup(backup_cache)  # Dump old cache
-        backup_cache = backup_cache.joinpath(f"{time.strftime('%Y%m%d')}/{cam_id}")
-        backup_cache.mkdir(parents=True, exist_ok=True)
-        file = backup_cache.joinpath(f"{time.strftime('%Y%m%d-%H%M%S')}.jpg")
-        if encoded_bytes is not None:
-            file.write_bytes(encoded_bytes)
-        elif img is not None:
-            img.save(file)
+        try:
+            # The root is never created here, so an unmounted USB key does not fill the SD card
+            if not self._backup_folder.is_dir():
+                raise FileNotFoundError(f"backup folder {self._backup_folder} is missing")
+            backup_cache = self._backup_folder / folder
+            backup_cache.mkdir(exist_ok=True)
+            # Cleanup runs once per hour; the timestamp is set after it succeeds, so a failure
+            # (key unplugged) is retried with the next saved frame.
+            now = time.monotonic()
+            if now - self._last_backup_clean >= 3600:
+                self._clean_local_backup()
+                self._last_backup_clean = now
+            day_cache = backup_cache / time.strftime("%Y%m%d")
+            day_cache.mkdir(exist_ok=True)
+            cam_cache = day_cache / str(cam_id)
+            cam_cache.mkdir(exist_ok=True)
+            file = cam_cache / f"{time.strftime('%Y%m%d-%H%M%S')}.jpg"
+            # Write next to the target then rename, so a key unplugged mid-write never leaves a truncated jpg
+            tmp = file.with_suffix(".jpg.tmp")
+            if encoded_bytes is not None:
+                tmp.write_bytes(encoded_bytes)
+            elif img is not None:
+                img.save(tmp, format="JPEG")
+            tmp.replace(file)
+            self._backup_unavailable = False
+        except OSError as e:
+            if not self._backup_unavailable:
+                logger.warning("Frames are not saved, retrying every %d s: %s", BACKUP_RETRY_PERIOD, e)
+            self._backup_unavailable = True
+            self._backup_retry_at = time.monotonic() + BACKUP_RETRY_PERIOD
 
-    def _clean_local_backup(self, backup_cache: Path) -> None:
-        """Clean local backup when it's bigger than _backup_size MB
+    def _clean_local_backup(self) -> None:
+        """Delete the oldest days of the backup, save/ first then alerts/, while the filesystem holding
+        it is over _backup_size MB used or under 10% free.
 
-        Args:
-            backup_cache (Path): backup to clean
+        shutil.disk_usage is one statvfs call, so this never walks the key. Cleanup runs hourly, so the
+        10% free margin is the headroom for one hour of frames (a few hundred MB).
         """
-        backup_by_days = list(backup_cache.glob("*"))
-        backup_by_days.sort()
-        for folder in backup_by_days:
-            s = sum(f.stat().st_size for f in backup_cache.rglob("*") if f.is_file()) // 1024**2
-            if s > self._backup_size:
-                shutil.rmtree(folder)
-            else:
-                break
+
+        def over() -> bool:
+            usage = shutil.disk_usage(self._backup_folder)
+            return usage.free < usage.total // 10 or (usage.total - usage.free) // 1024**2 > self._backup_size
+
+        for folder in ("save", "alerts"):
+            for day in sorted((self._backup_folder / folder).glob("*")):
+                if not over():
+                    return
+                shutil.rmtree(day)
