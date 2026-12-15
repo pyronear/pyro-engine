@@ -1,0 +1,70 @@
+from datetime import datetime
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from pyroengine.registration import ReferenceBank, prepare, register
+
+W, H = 1280, 720
+
+
+def _scene(seed: int = 0) -> np.ndarray:
+    """Textured terrain: smoothed noise and a few hard edges"""
+    rng = np.random.default_rng(seed)
+    img = cv2.GaussianBlur(rng.uniform(0, 255, (H, W)).astype(np.float32), (0, 0), 3)
+    for _ in range(40):
+        x, y = rng.integers(0, W), rng.integers(H // 2, H)
+        cv2.rectangle(img, (int(x), int(y)), (int(x) + 60, int(y) + 25), float(rng.uniform(0, 255)), -1)
+    return img
+
+
+def _shifted(img: np.ndarray, dx: float, dy: float) -> Image.Image:
+    warp = np.array([[1, 0, dx], [0, 1, dy]], dtype=np.float32)
+    out = cv2.warpAffine(img, warp, (W, H), borderMode=cv2.BORDER_REFLECT)
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+
+
+def test_register_recovers_a_translation():
+    scene = _scene()
+    r = register(prepare(_shifted(scene, 0, 0)), prepare(_shifted(scene, 12, -5)))
+    assert r is not None
+    dx, dy, score = r
+    assert dx * W == pytest.approx(12, abs=0.5)
+    assert dy * H == pytest.approx(-5, abs=0.5)
+    assert score > 0.9
+
+
+def test_register_rejects_frames_of_another_shape():
+    scene = _scene()
+    small = _shifted(scene, 0, 0).resize((W // 2, H // 2 + 40))
+    assert register(prepare(_shifted(scene, 0, 0)), prepare(small)) is None
+
+
+def test_bank_chains_slot_references_to_the_anchor():
+    scene = _scene()
+    bank = ReferenceBank("key", _shifted(scene, 0, 0))
+    # A midday frame of a camera that moved by 8 px becomes the midday reference, linked to the anchor
+    bank.refresh(_shifted(scene, 8, 0), datetime(2026, 12, 15, 12, 30))
+    assert bank.refs["2"].offset[0] * W == pytest.approx(8, abs=0.5)
+    assert bank.refs["2"].hops == 1
+    # The slot is not refreshed again the same day
+    bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 15, 12, 45))
+    assert bank.refs["2"].offset[0] * W == pytest.approx(8, abs=0.5)
+    # Outside mid-slot hours, a slot that has a reference keeps it
+    bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 16, 14, 0))
+    assert bank.refs["2"].day == datetime(2026, 12, 15).date()
+
+    shift = bank.measure(_shifted(scene, 10, 3))
+    assert shift is not None
+    assert shift[0] * W == pytest.approx(10, abs=0.5)
+    assert shift[1] * H == pytest.approx(3, abs=0.5)
+
+
+def test_bank_ignores_frames_that_match_nothing():
+    bank = ReferenceBank("key", _shifted(_scene(0), 0, 0))
+    other = _shifted(_scene(1), 0, 0)
+    bank.refresh(other, datetime(2026, 12, 15, 12, 0))
+    assert set(bank.refs) == {"anchor"}
+    assert bank.measure(other) is None
