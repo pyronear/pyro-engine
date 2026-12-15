@@ -138,3 +138,22 @@ def test_restream_relaunches_ffmpeg_until_terminated(monkeypatch):
     launched = len(FakeFfmpeg.launched)
     time.sleep(0.05)
     assert len(FakeFfmpeg.launched) == launched
+
+
+def test_restream_retries_when_ffmpeg_cannot_be_launched(monkeypatch):
+    fake_ffmpeg(monkeypatch, stream)
+    attempts = []
+
+    def failing_then_fine(cmd, **kwargs):
+        attempts.append(cmd)
+        if len(attempts) == 1:
+            raise OSError("no more processes")
+        return FakeFfmpeg(cmd, **kwargs)
+
+    monkeypatch.setattr(stream.subprocess, "Popen", failing_then_fine)
+    proc = stream.RestreamProcess(["ffmpeg"], "cam")
+    try:
+        assert wait_for(lambda: FakeFfmpeg.launched)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=2)

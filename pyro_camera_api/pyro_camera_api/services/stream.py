@@ -190,12 +190,16 @@ class RestreamProcess:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            proc = self._proc = subprocess.Popen(self._cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            if self._stop.is_set():
-                # terminate() ran between the loop check and Popen and missed this process
-                proc.terminate()
-            log_ffmpeg_output(proc, self._camera_id)  # returns once ffmpeg has exited
-            proc.wait()
+            try:
+                proc = self._proc = subprocess.Popen(self._cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            except OSError as exc:
+                logger.error("[%s] Failed to launch ffmpeg restream, %s", self._camera_id, exc)
+            else:
+                if self._stop.is_set():
+                    # terminate() ran between the loop check and Popen and missed this process
+                    proc.terminate()
+                log_ffmpeg_output(proc, self._camera_id)  # returns once ffmpeg has exited
+                proc.wait()
             if not self._stop.wait(RESTART_PAUSE_S):
                 logger.warning("[%s] ffmpeg restream ended, restarting", self._camera_id)
 
