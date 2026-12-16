@@ -9,8 +9,8 @@ A PTZ camera does not come back exactly to its preset, and drifts over time. Fra
 (translation only) on the terrain and the skyline, the sky above being left out since clouds move. The
 skyline is found once per pose, on the anchor, and the same rows are used for every frame of the pose. The
 reference image (the anchor) does not match every frame: night, low sun and seasons change the
-scene. A bank keeps, in RAM, one recent patrol frame per 6 h slot of the day, each linked back to the
-anchor, and a frame is measured on the reference it matches best.
+scene. A bank keeps, in RAM, one recent patrol frame per slot of the day (morning, midday, evening), each
+registered directly on the anchor, and a frame is measured on the reference it matches best.
 """
 
 import functools
@@ -40,7 +40,8 @@ SKY_REVISION = "v1.0.0"
 SKY_MODEL = "skysegsmall_sim-opt-fp16"
 SKY_INPUT = 384
 VALID = 0.5  # lowest score of a registration that is trusted
-DIRECT = 0.7  # score from which a new reference is linked straight to the anchor
+# UTC hour at which each slot's reference is retaken, once a day
+REFRESH_HOUR = {"morning": 8, "midday": 12, "evening": 15}
 
 
 class Prepared(NamedTuple):
@@ -112,20 +113,20 @@ def register(ref: Prepared, img: Prepared) -> Optional[Tuple[float, float, float
     return float(warp[0, 2]) / WIDTH, float(warp[1, 2]) / ref.height, float(score)
 
 
-def slot_of(t: datetime) -> int:
-    """6 h slot of the day: 0 night (21-03), 1 morning (03-09), 2 midday (09-15), 3 evening (15-21)"""
-    return (t.hour + 3) // 6 % 4
+def slot_of(t: datetime) -> str:
+    """Slot of a UTC time. Lighting follows the sun's direction, which is south around 12:00 UTC in Western Europe
+    all year: only the length of mornings and evenings changes with the season. Night frames never get here."""
+    return "morning" if t.hour < 10 else "midday" if t.hour < 14 else "evening"
 
 
 class Reference(NamedTuple):
     img: Prepared
     offset: Tuple[float, float]  # from the anchor, relative
-    hops: int  # registrations between this reference and the anchor
     day: Optional[date]  # day it was taken, None for the anchor
 
 
 class ReferenceBank:
-    """The anchor and one recent patrol frame per 6 h slot of one pose, kept in RAM.
+    """The anchor and one recent patrol frame per slot of the day of one pose, kept in RAM.
 
     Args:
         key: bucket key of the anchor, to tell when the reference image of the pose changed
@@ -135,32 +136,26 @@ class ReferenceBank:
     def __init__(self, key: str, anchor: Image.Image) -> None:
         self.key = key
         self.top = skyline_top(anchor)
-        self.refs: Dict[str, Reference] = {"anchor": Reference(prepare(anchor, self.top), (0.0, 0.0), 0, None)}
+        self.refs: Dict[str, Reference] = {"anchor": Reference(prepare(anchor, self.top), (0.0, 0.0), None)}
 
     def refresh(self, frame: Image.Image, now: datetime) -> None:
-        """Take a patrol frame as the reference of its slot: when the slot has none, or once a day at mid-slot.
+        """Take a patrol frame as the reference of its slot: when the slot has none, or once a day at its refresh hour.
 
-        A new reference is linked to the anchor when it matches it well, else to the reference it matches
-        with the fewest registrations to the anchor, so that chains stay short instead of growing every day.
+        A frame joins only if it registers directly on the anchor. References are never chained through one
+        another, so a wrong registration cannot be passed on to the next ones.
+
+        Args:
+            frame: patrol frame of the pose
+            now: current UTC time
         """
         slot = slot_of(now)
-        current = self.refs.get(str(slot))
-        # mid-slot hours are 0, 6, 12 and 18
-        if current is not None and (current.day == now.date() or now.hour % 6 != 0):
+        current = self.refs.get(slot)
+        if current is not None and (current.day == now.date() or now.hour != REFRESH_HOUR[slot]):
             return
         img = prepare(frame, self.top)
-        links = {name: register(ref.img, img) for name, ref in self.refs.items() if name != str(slot)}
-        valid = {name: r for name, r in links.items() if r is not None and r[2] >= VALID}
-        if not valid:
-            return
-        anchor = valid.get("anchor")
-        if anchor is not None and anchor[2] >= DIRECT:
-            name = "anchor"
-        else:
-            name = min(valid, key=lambda n: (self.refs[n].hops, -valid[n][2]))
-        dx, dy, _ = valid[name]
-        base = self.refs[name]
-        self.refs[str(slot)] = Reference(img, (base.offset[0] + dx, base.offset[1] + dy), base.hops + 1, now.date())
+        r = register(self.refs["anchor"].img, img)
+        if r is not None and r[2] >= VALID:
+            self.refs[slot] = Reference(img, (r[0], r[1]), now.date())
 
     def measure(self, frame: Image.Image) -> Optional[Tuple[float, float, float]]:
         """Shift of a frame from the anchor (relative dx, dy) and the score of the reference it matched best"""

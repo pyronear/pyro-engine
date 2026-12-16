@@ -10,7 +10,7 @@ import shutil
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -658,7 +658,7 @@ class Engine(Predictor):
         bank = self.shift_banks.get(cam_key)
         if bank is not None:
             try:
-                bank.refresh(frame, datetime.now())
+                bank.refresh(frame, datetime.now(timezone.utc))
             except Exception:  # the measure is optional: it must never stop detection
                 logger.exception("[%s] Camera shift: could not refresh the references", cam_key)
 

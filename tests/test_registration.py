@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from pyroengine import registration
-from pyroengine.registration import CROP_TOP, ReferenceBank, prepare, register, skyline_top
+from pyroengine.registration import CROP_TOP, ReferenceBank, prepare, register, skyline_top, slot_of
 
 W, H = 1280, 720
 
@@ -49,19 +49,29 @@ def test_register_rejects_frames_of_another_shape():
     assert register(prepare(_shifted(scene, 0, 0)), prepare(small)) is None
 
 
-def test_bank_chains_slot_references_to_the_anchor(fixed_cut):
+def test_slot_of_follows_the_sun_in_utc():
+    assert [slot_of(datetime(2026, 6, 21, h)) for h in (4, 9, 10, 13, 14, 20)] == [
+        "morning",
+        "morning",
+        "midday",
+        "midday",
+        "evening",
+        "evening",
+    ]
+
+
+def test_bank_links_slot_references_to_the_anchor(fixed_cut):
     scene = _scene()
     bank = ReferenceBank("key", _shifted(scene, 0, 0))
-    # A midday frame of a camera that moved by 8 px becomes the midday reference, linked to the anchor
+    # A midday frame of a camera that moved by 8 px becomes the midday reference, registered on the anchor
     bank.refresh(_shifted(scene, 8, 0), datetime(2026, 12, 15, 12, 30))
-    assert bank.refs["2"].offset[0] * W == pytest.approx(8, abs=0.5)
-    assert bank.refs["2"].hops == 1
+    assert bank.refs["midday"].offset[0] * W == pytest.approx(8, abs=0.5)
     # The slot is not refreshed again the same day
     bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 15, 12, 45))
-    assert bank.refs["2"].offset[0] * W == pytest.approx(8, abs=0.5)
-    # Outside mid-slot hours, a slot that has a reference keeps it
-    bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 16, 14, 0))
-    assert bank.refs["2"].day == datetime(2026, 12, 15).date()
+    assert bank.refs["midday"].offset[0] * W == pytest.approx(8, abs=0.5)
+    # Outside its refresh hour, a slot that has a reference keeps it
+    bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 16, 13, 0))
+    assert bank.refs["midday"].day == datetime(2026, 12, 15).date()
 
     shift = bank.measure(_shifted(scene, 10, 3))
     assert shift is not None
