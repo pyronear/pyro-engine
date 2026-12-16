@@ -207,3 +207,46 @@ def test_disable_osd_flips_only_the_overlay_flags():
     assert "<enabled>true</enabled>" not in sent
     # Everything but the flags is untouched.
     assert re.sub(r"<enabled>\w+</enabled>", "", sent) == re.sub(r"<enabled>\w+</enabled>", "", enabled)
+
+
+# ---------------------------------------------------------------------------
+# Capture
+# ---------------------------------------------------------------------------
+
+
+def _jpeg() -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 36)).save(buf, "JPEG")
+    return buf.getvalue()
+
+
+def _snapshot_cam(statuses: list[int]) -> tuple[HikvisionCamera, MagicMock]:
+    cam, _ = _make_cam({})
+    answers = []
+    for status in statuses:
+        resp = _response(status)
+        if status == 200:
+            resp.content = _jpeg()
+        answers.append(resp)
+    cam._request = MagicMock(side_effect=answers)
+    return cam, cam._request
+
+
+def test_capture_asks_for_the_best_snapshot_quality():
+    cam, request = _snapshot_cam([200])
+    assert cam.capture() is not None
+    _, kwargs = request.call_args
+    assert kwargs["params"] == {"snapShotImageType": "JPEG", "imageQuality": "best"}
+
+
+def test_capture_falls_back_once_when_the_firmware_rejects_image_quality():
+    cam, request = _snapshot_cam([400, 200, 200])
+    assert cam.capture() is not None
+    assert "params" not in request.call_args_list[1].kwargs
+    assert cam.capture() is not None
+    assert request.call_args_list[2].kwargs["params"] is None
+    assert request.call_count == 3
