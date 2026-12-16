@@ -135,11 +135,13 @@ training. A frame sent after its capture left the camera API buffer (`FRAME_BUFF
 
 Optional camera shift: with `CAMERA_SHIFT=true` in `.env`, the engine measures how much each pose moved from
 its reference image (the first daily pose image pyro-api received) and sends it with the alerts (`shift_x`, `shift_y`,
-`shift_score`). It keeps in RAM the reference image and one recent frame per slot of the day (morning, midday,
+`shift_score`, and the key of the reference image as `shift_reference`). It keeps in RAM the reference image and one recent frame per slot of the day (morning, midday,
 evening: 1 h after sunrise, solar noon and 1 h before sunset at the camera's location, which the API gives; about
 0.5 MB per pose), each registered directly on the reference image. The masks are not moved yet: this only collects the measures. A pose has no shift until its first daily image.
 Frames are registered below the skyline found once per pose by a sky segmentation model downloaded from Hugging
-Face (`pyronear/skyseg`); when it cannot be downloaded, the rows below 45 % of the height are used.
+Face (`pyronear/skyseg`); when it cannot be downloaded, the rows below 45 % of the height are used. The top 10 %
+and bottom 12 % of the image are never used: some cameras write their name and the date there, and this text, which
+does not move with the camera, would hold the shift at 0. Text written elsewhere in the image would still do so.
 
 Optional temporal validation of alerts: with `COMPOSE_PROFILES=temporal` and `TEMPORAL_API_URL=http://localhost:8082`
 in `.env`, the stack also starts `pyro_temporal_api`. While an alert is ongoing, the engine sends the last frames and

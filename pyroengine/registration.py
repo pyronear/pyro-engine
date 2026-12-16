@@ -35,6 +35,10 @@ WIDTH = 640  # registration width: 480-640 px keep the error under 1 px at full 
 CROP_TOP = 0.45  # rows above are mostly sky: the cut when the skyline is not found
 SKY_MARGIN = 0.05  # kept above the skyline, more than the camera moves
 MAX_TOP = 0.6  # a skyline lower than this is a sky model error (night, fog): the fixed cut is used
+# Text burnt into the image (name, date) does not move with the camera, and registration would lock onto it:
+# some cameras write it in a band along the top or the bottom edge, so these bands are never used
+OVERLAY_TOP = 0.1
+OVERLAY_BOTTOM = 0.88
 # Sky segmentation model of smoke-localization, downloaded once
 SKY_REPO_ID = "pyronear/skyseg"
 SKY_REVISION = "v1.0.0"
@@ -88,7 +92,7 @@ def prepare(img: Image.Image, top: float = CROP_TOP) -> Prepared:
     gray = np.asarray(img.convert("L"))
     height = round(WIDTH * gray.shape[0] / gray.shape[1])
     gray = cv2.resize(gray, (WIDTH, height), interpolation=cv2.INTER_AREA)
-    g = gray[int(height * top) :].astype(np.float32) / 255.0
+    g = gray[int(height * max(top, OVERLAY_TOP)) : int(height * OVERLAY_BOTTOM)].astype(np.float32) / 255.0
     mag = cv2.magnitude(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1))
     return Prepared(mag / max(float(mag.max()), 1e-6), height)
 
@@ -167,15 +171,22 @@ class ReferenceBank:
             lat: latitude of the camera
             lon: longitude of the camera
         """
-        times = slot_times(now.date(), lat, lon)
-        slot = min(times, key=lambda s: abs(times[s] - now))
+        # Slots of the day before and after too: the local evening can fall after midnight UTC
+        day, slot, time = min(
+            (
+                (d, s, t)
+                for d in (now.date() + timedelta(days=k) for k in (-1, 0, 1))
+                for s, t in slot_times(d, lat, lon).items()
+            ),
+            key=lambda c: abs(c[2] - now),
+        )
         current = self.refs.get(slot)
-        if current is not None and (current.day == now.date() or abs(times[slot] - now) > SLOT_WINDOW):
+        if current is not None and (current.day == day or abs(time - now) > SLOT_WINDOW):
             return
         img = prepare(frame, self.top)
         r = register(self.refs["anchor"].img, img)
         if r is not None and r[2] >= VALID:
-            self.refs[slot] = Reference(img, (r[0], r[1]), now.date())
+            self.refs[slot] = Reference(img, (r[0], r[1]), day)
 
     def measure(self, frame: Image.Image) -> Optional[Tuple[float, float, float]]:
         """Shift of a frame from the anchor (relative dx, dy) and the score of the reference it matched best"""

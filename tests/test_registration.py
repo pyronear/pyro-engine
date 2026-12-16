@@ -89,6 +89,30 @@ def test_bank_links_slot_references_to_the_anchor(fixed_cut):
     assert shift[1] * H == pytest.approx(3, abs=0.5)
 
 
+def test_bank_takes_the_local_evening_after_midnight_utc(fixed_cut):
+    """In California in June, sunset is after midnight UTC: the evening slot belongs to the day before"""
+    scene = _scene()
+    bank = ReferenceBank("key", _shifted(scene, 0, 0))
+    bank.refresh(_shifted(scene, 4, 0), datetime(2026, 6, 22, 2, 20, tzinfo=timezone.utc), 36.7, -119.8)
+    assert set(bank.refs) == {"anchor", "evening"}
+    assert bank.refs["evening"].day == date(2026, 6, 21)
+
+
+def test_registration_ignores_text_burnt_into_the_image():
+    """A name or a date written by the camera stays still when the camera moves: it must not hold the shift at 0"""
+    scene = _scene() * 0.2 + 100  # low contrast terrain: the text would dominate the gradient
+
+    def frame(dx: float) -> Image.Image:
+        img = np.asarray(_shifted(scene, dx, 0)).copy()
+        cv2.putText(img, "CAMERA 12  15-12-2026 12:00:00", (40, int(H * 0.95)), cv2.FONT_HERSHEY_SIMPLEX, 1.2, 255, 3)
+        cv2.putText(img, "15-12-2026 12:00:00", (40, int(H * 0.06)), cv2.FONT_HERSHEY_SIMPLEX, 1.2, 255, 3)
+        return Image.fromarray(img)
+
+    r = register(prepare(frame(0), top=0.0), prepare(frame(30), top=0.0))
+    assert r is not None
+    assert r[0] * W == pytest.approx(30, abs=1)
+
+
 def test_bank_ignores_frames_that_match_nothing(fixed_cut):
     bank = ReferenceBank("key", _shifted(_scene(0), 0, 0))
     other = _shifted(_scene(1), 0, 0)
@@ -99,7 +123,7 @@ def test_bank_ignores_frames_that_match_nothing(fixed_cut):
 
 def test_register_leaves_cached_references_unchanged():
     """A crop OpenCV needs no padding for (640x240) must not be modified by registration"""
-    frame = Image.fromarray(np.clip(_scene(), 0, 255).astype(np.uint8)).resize((1280, 872))
+    frame = Image.fromarray(np.clip(_scene(), 0, 255).astype(np.uint8)).resize((1280, 1116))
     ref, img = prepare(frame), prepare(frame)
     assert ref.grad.shape == (240, 640)
     before = ref.grad.copy()
