@@ -112,6 +112,7 @@ services:
       CROP_REFINE: ${CROP_REFINE:-false}
       TEMPORAL_NATIVE_FRAMES: ${TEMPORAL_NATIVE_FRAMES:-false}
       NATIVE_CROPS: ${NATIVE_CROPS:-false}
+      CAMERA_SHIFT: ${CAMERA_SHIFT:-false}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./data:/usr/src/app/data

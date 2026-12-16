@@ -13,7 +13,7 @@ import onnx
 import pytest
 from dotenv import load_dotenv
 from PIL import Image
-from requests.exceptions import ReadTimeout
+from requests.exceptions import ReadTimeout, RequestException
 
 from pyroengine.engine import CONTEXT_MAX_SIDE, ContextCrop, Engine
 
@@ -820,3 +820,119 @@ def test_engine_occlusion(tmpdir_factory, mock_wildfire_stream, mock_wildfire_im
 
         # Predictions are filtered by the occlusion mask, so no wildfire is detected
         assert engine._states["dummy_cam"]["ongoing"] is False
+
+
+def test_process_alerts_sends_camera_shift(tmp_path):
+    """The shift is measured once per alert frame and sent with it; None without a reference bank."""
+    engine, fake_client, cam_id = _build_engine_with_fake_client(tmp_path)
+    _stage_dummy_alert(engine, cam_id)
+    engine._process_alerts()
+    assert fake_client.create_detection.call_args.kwargs["shift"] is None
+
+    bank = MagicMock(key="1-ref.jpg")
+    bank.measure.return_value = (0.01, -0.002, 0.8)
+    engine.shift_banks[cam_id] = bank
+    _stage_dummy_alert(engine, cam_id)
+    engine._process_alerts()
+    assert fake_client.create_detection.call_args.kwargs["shift"] == (0.01, -0.002, 0.8, "1-ref.jpg")
+    assert bank.measure.call_count == 1
+
+
+def test_update_shift_bank_follows_the_reference_image(tmp_path, monkeypatch):
+    monkeypatch.setattr("pyroengine.registration.skyline_top", lambda _img: 0.45)
+    engine = Engine(cache_folder=str(tmp_path))
+    buf = io.BytesIO()
+    Image.new("RGB", (640, 360)).save(buf, format="JPEG")
+    fetched = []
+
+    def fake_get(url, timeout=None):
+        fetched.append(url)
+        return MagicMock(content=buf.getvalue())
+
+    monkeypatch.setattr("pyroengine.engine.requests.get", fake_get)
+    pose = {"id": 1, "reference_image": "a", "reference_image_url": "url-a"}
+    engine._update_shift_bank("cam", pose)
+    assert engine.shift_banks["cam"].key == "a"
+    engine._update_shift_bank("cam", pose)
+    assert fetched == ["url-a"]  # same image: the bank and its references are kept
+
+    engine._update_shift_bank("cam", {"id": 1, "reference_image": "b", "reference_image_url": "url-b"})
+    assert engine.shift_banks["cam"].key == "b"
+
+    for no_reference in (None, {"id": 1, "reference_image": None, "reference_image_url": None}):
+        engine._update_shift_bank("cam", no_reference)
+        assert "cam" not in engine.shift_banks
+
+
+def test_update_shift_bank_drops_the_old_bank_when_the_new_image_is_unavailable(tmp_path, monkeypatch):
+    engine = Engine(cache_folder=str(tmp_path))
+    engine.shift_banks["cam"] = MagicMock(key="a")
+
+    def failing_get(url, timeout=None):
+        raise RequestException("unreachable")
+
+    monkeypatch.setattr("pyroengine.engine.requests.get", failing_get)
+    engine._update_shift_bank("cam", {"id": 1, "reference_image": "b", "reference_image_url": "url-b"})
+    assert "cam" not in engine.shift_banks
+
+
+def test_predict_fetches_the_reference_image_only_with_camera_shift(tmp_path, mock_forest_image, monkeypatch):
+    engine, fake_client, cam_id = _build_engine_with_pose_stub(tmp_path, datetime(2026, 5, 1, 9, 0, 0))
+    fake_client.get_current_poses.return_value = MagicMock(
+        raise_for_status=MagicMock(),
+        json=MagicMock(return_value=[{"id": 7, "reference_image": "ref", "reference_image_url": "url-ref"}]),
+    )
+    updates = []
+    monkeypatch.setattr(engine, "_update_shift_bank", lambda key, pose: updates.append((key, pose)))
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 9, 0, 0))
+    fake_client.get_current_poses.assert_not_called()
+
+    engine.camera_shift = True
+    engine._states[cam_id]["last_bbox_mask_fetch"] = None
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 9, 0, 0))
+    assert updates == [(cam_id, {"id": 7, "reference_image": "ref", "reference_image_url": "url-ref"})]
+
+
+def test_measure_shift_clamps_a_rounded_score(tmp_path):
+    engine = Engine(cache_folder=str(tmp_path))
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 36)).save(buf, format="JPEG")
+    engine.shift_banks["cam"] = MagicMock(
+        key="1-ref.jpg", measure=MagicMock(return_value=(0.0, 0.0, 1.000000027762005))
+    )
+    assert engine._measure_shift("cam", buf.getvalue()) == (0.0, 0.0, 1.0, "1-ref.jpg")
+    engine.shift_banks["cam"].measure.return_value = (1.5, 0.0, 0.9)
+    assert engine._measure_shift("cam", buf.getvalue()) is None
+
+
+def test_camera_shift_errors_never_stop_detection(tmp_path, mock_forest_image, monkeypatch):
+    engine, _, cam_id = _build_engine_with_pose_stub(tmp_path, datetime(2026, 5, 1, 9, 0, 0))
+    broken = MagicMock(
+        refresh=MagicMock(side_effect=RuntimeError("bug")), measure=MagicMock(side_effect=RuntimeError("bug"))
+    )
+    engine.shift_banks[cam_id] = broken
+    engine.cam_coords[cam_id.split("_")[0]] = (48.9, 2.4)
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 9, 0, 0))
+    broken.refresh.assert_called_once()
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 36)).save(buf, format="JPEG")
+    assert engine._measure_shift(cam_id, buf.getvalue()) is None
+
+    def broken_bank(key, anchor):
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr("pyroengine.engine.ReferenceBank", broken_bank)
+    monkeypatch.setattr("pyroengine.engine.requests.get", lambda *_, **__: MagicMock(content=buf.getvalue()))
+    engine._update_shift_bank(cam_id, {"id": 1, "reference_image": "b", "reference_image_url": "url-b"})
+    assert cam_id not in engine.shift_banks
+
+
+def test_heartbeat_keeps_the_camera_location_for_the_shift(tmp_path):
+    engine = Engine(cache_folder=str(tmp_path), camera_shift=True)
+    client_mock = MagicMock()
+    client_mock.heartbeat.return_value = MagicMock(
+        status_code=200, json=MagicMock(return_value={"lat": 48.9, "lon": 2.4})
+    )
+    engine.api_client["1.2.3.4"] = client_mock
+    engine.maybe_heartbeat("1.2.3.4_0")
+    assert engine.cam_coords["1.2.3.4"] == (48.9, 2.4)

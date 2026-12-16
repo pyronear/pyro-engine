@@ -10,11 +10,12 @@ import shutil
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import requests
 from PIL import Image
 from pyro_predictor import Predictor
 from pyro_predictor.utils import box_iou, nms
@@ -22,6 +23,7 @@ from pyroclient import client
 from requests.exceptions import RequestException
 from requests.models import Response
 
+from pyroengine.registration import ReferenceBank
 from pyroengine.temporal_client import TemporalClient
 
 __all__ = ["ContextCrop", "Engine"]
@@ -118,6 +120,8 @@ class Engine(Predictor):
         save_detections_frames: Save all locally detection frames locally
         backup_folder: folder where saved frames go (default: <cache_folder>/backup). It is never created by
             the engine: when missing (e.g. unmounted USB key), frames are not saved
+        camera_shift: measure how much each pose moved from its reference image and send it with the alerts
+            (shadow mode: the masks are not moved)
         kwargs: keyword args of Classifier
 
     Examples:
@@ -157,6 +161,7 @@ class Engine(Predictor):
         temporal_job_timeout: float = 120.0,
         temporal_min_score: float = 0.2,
         crop_refine: bool = False,
+        camera_shift: bool = False,
         temporal_native_frames: bool = False,
         **kwargs: Any,  # ruff: ignore[any-type]
     ) -> None:
@@ -176,6 +181,11 @@ class Engine(Predictor):
         self.temporal_job_timeout = temporal_job_timeout
         self.temporal_min_score = temporal_min_score
         self.crop_refine = crop_refine
+        self.camera_shift = camera_shift
+        # cam_key -> anchor and recent references of the pose, to measure the camera shift
+        self.shift_banks: Dict[str, ReferenceBank] = {}
+        # camera ip -> (lat, lon) from the API, to find the sun times of the bank's slots
+        self.cam_coords: Dict[str, Tuple[float, float]] = {}
         # Score events on the camera frame at its native size instead of the resized one: the model cuts
         # its patches from normalized boxes, so small or distant smoke keeps the detail the resize loses.
         self.temporal_native_frames = temporal_native_frames
@@ -545,9 +555,16 @@ class Engine(Predictor):
             return
         # Short per-request timeout so a slow API never holds the frame loop
         try:
-            self.heartbeat(cam_id, timeout=1)
+            response = self.heartbeat(cam_id, timeout=1)
         except RequestException as e:
             logger.warning("[%s] Heartbeat failed: %s", cam_id, e)
+        else:
+            if self.camera_shift and response.status_code == 200:
+                try:
+                    camera = response.json()
+                    self.cam_coords[ip] = (float(camera["lat"]), float(camera["lon"]))
+                except (ValueError, KeyError, TypeError):
+                    logger.warning("[%s] No camera location in the heartbeat response", cam_id)
         self._last_heartbeat[ip] = time.monotonic()
 
     def predict(
@@ -645,6 +662,26 @@ class Engine(Predictor):
                         logger.debug("[%s] Occlusion masks: %s", cam_key, bbox_mask_dict)
                     except RequestException as e:
                         logger.warning("[%s] Failed to fetch occlusion masks (pose %s): %s", cam_key, pose_id, e)
+                    if self.camera_shift:
+                        try:
+                            response = self.api_client[ip].get_current_poses()
+                            response.raise_for_status()
+                            pose = next((p for p in response.json() if p["id"] == pose_id), None)
+                            self._update_shift_bank(cam_key, pose)
+                        except RequestException as e:
+                            logger.warning(
+                                "[%s] Failed to fetch the reference image (pose %s): %s", cam_key, pose_id, e
+                            )
+                        except Exception:  # the measure is optional: it must never stop detection
+                            logger.exception("[%s] Camera shift: could not update the reference", cam_key)
+
+        bank = self.shift_banks.get(cam_key)
+        coords = self.cam_coords.get(cam_key.split("_")[0])
+        if bank is not None and coords is not None:
+            try:
+                bank.refresh(frame, datetime.now(timezone.utc), *coords)
+            except Exception:  # the measure is optional: it must never stop detection
+                logger.exception("[%s] Camera shift: could not refresh the references", cam_key)
 
         # Inference with ONNX
         if fake_pred is None:
@@ -1150,6 +1187,59 @@ class Engine(Predictor):
             existing = np.vstack([existing, box[None, :]])
         return out
 
+    def _update_shift_bank(self, cam_key: str, pose: Optional[Dict[str, Any]]) -> None:
+        """Start a reference bank from the reference image of the pose, or a new one when it changed.
+
+        The API sets it from the first daily pose image it receives: none before that.
+        """
+        key = pose.get("reference_image") if pose else None
+        url = pose.get("reference_image_url") if pose else None
+        if not key or not url:
+            self.shift_banks.pop(cam_key, None)
+            return
+        if cam_key in self.shift_banks and self.shift_banks[cam_key].key == key:
+            return
+        try:
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            anchor = Image.open(io.BytesIO(response.content))
+            anchor.load()
+            bank = ReferenceBank(key, anchor)
+        except (RequestException, OSError) as e:
+            # The reference changed: the old bank would measure the shift from the wrong image
+            self.shift_banks.pop(cam_key, None)
+            logger.warning("[%s] Could not download the reference image: %s", cam_key, e)
+            return
+        except Exception:  # the measure is optional: it must never stop detection
+            self.shift_banks.pop(cam_key, None)
+            logger.exception("[%s] Camera shift: could not use the reference image", cam_key)
+            return
+        self.shift_banks[cam_key] = bank
+        logger.info(
+            "[%s] Camera shift measured from the reference image %s, rows below %.2f of the height",
+            cam_key,
+            key,
+            self.shift_banks[cam_key].top,
+        )
+
+    def _measure_shift(self, cam_id: str, jpeg_bytes: bytes) -> Optional[Tuple[float, float, float, str]]:
+        """Shift of an alert frame from the reference image of its pose, with the key of that image, None when
+        unknown"""
+        bank = self.shift_banks.get(cam_id)
+        if bank is None:
+            return None
+        try:
+            shift = bank.measure(Image.open(io.BytesIO(jpeg_bytes)))
+        except Exception:  # the measure is optional: it must never block the alerts
+            logger.exception("[%s] Camera shift: measure failed", cam_id)
+            return None
+        if shift is None or max(abs(shift[0]), abs(shift[1])) > 1:  # the API takes values in [-1, 1]
+            logger.info("[%s] Camera shift: no reliable registration", cam_id)
+            return None
+        # A correlation, can exceed 1 by rounding on an identical frame
+        logger.info("[%s] Camera shift: dx %.4f dy %.4f (score %.2f)", cam_id, *shift)
+        return shift[0], shift[1], min(shift[2], 1.0), bank.key
+
     def _stage_alert(
         self,
         context_crop: Optional[ContextCrop],
@@ -1208,6 +1298,8 @@ class Engine(Predictor):
                     _, pose_id = self.cam_creds[cam_id]
                     ip = cam_id.split("_")[0]
                     native = frame_info.get("native")
+                    if "shift" not in frame_info:  # measured once, the upload may be retried
+                        frame_info["shift"] = self._measure_shift(cam_id, jpeg_bytes)
                     response = self.api_client[ip].create_detection(
                         jpeg_bytes,
                         bboxes,
@@ -1217,6 +1309,7 @@ class Engine(Predictor):
                         temporal_model_scores=frame_info.get("temporal_scores"),
                         native_crops=native[0] if native else None,
                         native_crop_windows=native[1] if native else None,
+                        shift=frame_info["shift"],
                     )
 
                     if response.status_code >= 500 or response.status_code in RETRYABLE_STATUS:
