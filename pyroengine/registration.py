@@ -9,13 +9,14 @@ A PTZ camera does not come back exactly to its preset, and drifts over time. Fra
 (translation only) on the terrain and the skyline, the sky above being left out since clouds move. The
 skyline is found once per pose, on the anchor, and the same rows are used for every frame of the pose. The
 reference image (the anchor) does not match every frame: night, low sun and seasons change the
-scene. A bank keeps, in RAM, one recent patrol frame per slot of the day (morning, midday, evening), each
-registered directly on the anchor, and a frame is measured on the reference it matches best.
+scene. A bank keeps, in RAM, one recent patrol frame per slot of the day (1 h after sunrise, solar noon, 1 h before
+sunset), each registered directly on the anchor, and a frame is measured on the reference it matches best.
 """
 
 import functools
 import logging
-from datetime import date, datetime
+import math
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, NamedTuple, Optional, Tuple
 
 import cv2
@@ -40,8 +41,7 @@ SKY_REVISION = "v1.0.0"
 SKY_MODEL = "skysegsmall_sim-opt-fp16"
 SKY_INPUT = 384
 VALID = 0.5  # lowest score of a registration that is trusted
-# UTC hour at which each slot's reference is retaken, once a day
-REFRESH_HOUR = {"morning": 8, "midday": 12, "evening": 15}
+SLOT_WINDOW = timedelta(minutes=30)  # a slot's reference is retaken once a day, this close to the slot's time
 
 
 class Prepared(NamedTuple):
@@ -113,10 +113,26 @@ def register(ref: Prepared, img: Prepared) -> Optional[Tuple[float, float, float
     return float(warp[0, 2]) / WIDTH, float(warp[1, 2]) / ref.height, float(score)
 
 
-def slot_of(t: datetime) -> str:
-    """Slot of a UTC time. Lighting follows the sun's direction, which is south around 12:00 UTC in Western Europe
-    all year: only the length of mornings and evenings changes with the season. Night frames never get here."""
-    return "morning" if t.hour < 10 else "midday" if t.hour < 14 else "evening"
+def sun_times(day: date, lat: float, lon: float) -> Tuple[datetime, datetime, datetime]:
+    """UTC sunrise, solar noon and sunset (sunrise equation, a few minutes accurate)"""
+    j = (day - date(2000, 1, 1)).days - lon / 360  # mean solar time, in days since J2000
+    m = math.radians((357.5291 + 0.98560028 * j) % 360)  # mean anomaly
+    c = 1.9148 * math.sin(m) + 0.02 * math.sin(2 * m) + 0.0003 * math.sin(3 * m)
+    ecl = math.radians((math.degrees(m) + c + 282.9372) % 360)  # ecliptic longitude
+    transit = j + 0.0053 * math.sin(m) - 0.0069 * math.sin(2 * ecl)
+    dec = math.asin(math.sin(ecl) * math.sin(math.radians(23.4397)))
+    phi = math.radians(lat)
+    cos_w = (math.sin(math.radians(-0.833)) - math.sin(phi) * math.sin(dec)) / (math.cos(phi) * math.cos(dec))
+    w = math.degrees(math.acos(min(max(cos_w, -1.0), 1.0))) / 360
+    j2000 = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
+    return j2000 + timedelta(days=transit - w), j2000 + timedelta(days=transit), j2000 + timedelta(days=transit + w)
+
+
+def slot_times(day: date, lat: float, lon: float) -> Dict[str, datetime]:
+    """UTC time of each slot of the day. Fixed hours would not do: a 16:00 frame is midday light in June
+    and dusk in December. Night frames never get here: the engine skips them."""
+    sunrise, noon, sunset = sun_times(day, lat, lon)
+    return {"morning": sunrise + timedelta(hours=1), "midday": noon, "evening": sunset - timedelta(hours=1)}
 
 
 class Reference(NamedTuple):
@@ -138,19 +154,23 @@ class ReferenceBank:
         self.top = skyline_top(anchor)
         self.refs: Dict[str, Reference] = {"anchor": Reference(prepare(anchor, self.top), (0.0, 0.0), None)}
 
-    def refresh(self, frame: Image.Image, now: datetime) -> None:
-        """Take a patrol frame as the reference of its slot: when the slot has none, or once a day at its refresh hour.
+    def refresh(self, frame: Image.Image, now: datetime, lat: float, lon: float) -> None:
+        """Take a patrol frame as the reference of the closest slot: when the slot has none, or once a day close
+        to the slot's time.
 
         A frame joins only if it registers directly on the anchor. References are never chained through one
         another, so a wrong registration cannot be passed on to the next ones.
 
         Args:
             frame: patrol frame of the pose
-            now: current UTC time
+            now: current time, timezone aware
+            lat: latitude of the camera
+            lon: longitude of the camera
         """
-        slot = slot_of(now)
+        times = slot_times(now.date(), lat, lon)
+        slot = min(times, key=lambda s: abs(times[s] - now))
         current = self.refs.get(slot)
-        if current is not None and (current.day == now.date() or now.hour != REFRESH_HOUR[slot]):
+        if current is not None and (current.day == now.date() or abs(times[slot] - now) > SLOT_WINDOW):
             return
         img = prepare(frame, self.top)
         r = register(self.refs["anchor"].img, img)

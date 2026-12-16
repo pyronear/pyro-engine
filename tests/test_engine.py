@@ -909,6 +909,7 @@ def test_camera_shift_errors_never_stop_detection(tmp_path, mock_forest_image, m
         refresh=MagicMock(side_effect=RuntimeError("bug")), measure=MagicMock(side_effect=RuntimeError("bug"))
     )
     engine.shift_banks[cam_id] = broken
+    engine.cam_coords[cam_id.split("_")[0]] = (48.9, 2.4)
     _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 9, 0, 0))
     broken.refresh.assert_called_once()
     buf = io.BytesIO()
@@ -922,3 +923,14 @@ def test_camera_shift_errors_never_stop_detection(tmp_path, mock_forest_image, m
     monkeypatch.setattr("pyroengine.engine.requests.get", lambda *_, **__: MagicMock(content=buf.getvalue()))
     engine._update_shift_bank(cam_id, {"id": 1, "reference_image": "b", "reference_image_url": "url-b"})
     assert cam_id not in engine.shift_banks
+
+
+def test_heartbeat_keeps_the_camera_location_for_the_shift(tmp_path):
+    engine = Engine(cache_folder=str(tmp_path), camera_shift=True)
+    client_mock = MagicMock()
+    client_mock.heartbeat.return_value = MagicMock(
+        status_code=200, json=MagicMock(return_value={"lat": 48.9, "lon": 2.4})
+    )
+    engine.api_client["1.2.3.4"] = client_mock
+    engine.maybe_heartbeat("1.2.3.4_0")
+    assert engine.cam_coords["1.2.3.4"] == (48.9, 2.4)

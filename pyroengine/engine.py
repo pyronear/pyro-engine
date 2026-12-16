@@ -181,6 +181,8 @@ class Engine(Predictor):
         self.camera_shift = camera_shift
         # cam_key -> anchor and recent references of the pose, to measure the camera shift
         self.shift_banks: Dict[str, ReferenceBank] = {}
+        # camera ip -> (lat, lon) from the API, to find the sun times of the bank's slots
+        self.cam_coords: Dict[str, Tuple[float, float]] = {}
         # Set by the caller to send native crops: reads the JPEG of a region (left, top, right, bottom
         # in pixels, resized down to `width`) of a stored capture, None when it is no longer available.
         self.native_crop_reader: Optional[Callable[[str, str, Tuple[int, int, int, int], int], Optional[bytes]]] = None
@@ -542,9 +544,16 @@ class Engine(Predictor):
             return
         # Short per-request timeout so a slow API never holds the frame loop
         try:
-            self.heartbeat(cam_id, timeout=1)
+            response = self.heartbeat(cam_id, timeout=1)
         except RequestException as e:
             logger.warning("[%s] Heartbeat failed: %s", cam_id, e)
+        else:
+            if self.camera_shift and response.status_code == 200:
+                try:
+                    camera = response.json()
+                    self.cam_coords[ip] = (float(camera["lat"]), float(camera["lon"]))
+                except (ValueError, KeyError, TypeError):
+                    logger.warning("[%s] No camera location in the heartbeat response", cam_id)
         self._last_heartbeat[ip] = time.monotonic()
 
     def predict(
@@ -656,9 +665,10 @@ class Engine(Predictor):
                             logger.exception("[%s] Camera shift: could not update the reference", cam_key)
 
         bank = self.shift_banks.get(cam_key)
-        if bank is not None:
+        coords = self.cam_coords.get(cam_key.split("_")[0])
+        if bank is not None and coords is not None:
             try:
-                bank.refresh(frame, datetime.now(timezone.utc))
+                bank.refresh(frame, datetime.now(timezone.utc), *coords)
             except Exception:  # the measure is optional: it must never stop detection
                 logger.exception("[%s] Camera shift: could not refresh the references", cam_key)
 

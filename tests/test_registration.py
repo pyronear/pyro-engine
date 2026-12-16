@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 
 import cv2
 import numpy as np
@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from pyroengine import registration
-from pyroengine.registration import CROP_TOP, ReferenceBank, prepare, register, skyline_top, slot_of
+from pyroengine.registration import CROP_TOP, ReferenceBank, prepare, register, skyline_top, slot_times, sun_times
 
 W, H = 1280, 720
 
@@ -49,28 +49,38 @@ def test_register_rejects_frames_of_another_shape():
     assert register(prepare(_shifted(scene, 0, 0)), prepare(small)) is None
 
 
-def test_slot_of_follows_the_sun_in_utc():
-    assert [slot_of(datetime(2026, 6, 21, h)) for h in (4, 9, 10, 13, 14, 20)] == [
-        "morning",
-        "morning",
-        "midday",
-        "midday",
-        "evening",
-        "evening",
-    ]
+PARIS = (48.857, 2.352)
+
+
+@pytest.mark.parametrize(
+    ("day", "sunrise", "sunset"),
+    [(date(2026, 12, 21), "07:42", "15:56"), (date(2026, 6, 21), "03:47", "19:58")],  # UTC, published times
+)
+def test_sun_times(day, sunrise, sunset):
+    rise, noon, sets = sun_times(day, *PARIS)
+    for got, expected in ((rise, sunrise), (sets, sunset)):
+        want = datetime.combine(day, datetime.strptime(expected, "%H:%M").time(), timezone.utc)
+        assert abs(got - want) < timedelta(minutes=5)
+    assert rise < noon < sets
+
+
+def test_slot_times_follow_the_season():
+    winter, summer = slot_times(date(2026, 12, 21), *PARIS), slot_times(date(2026, 6, 21), *PARIS)
+    assert winter["evening"].hour == 14  # 1 h before a 15:56 UTC sunset
+    assert summer["evening"].hour == 18
 
 
 def test_bank_links_slot_references_to_the_anchor(fixed_cut):
     scene = _scene()
     bank = ReferenceBank("key", _shifted(scene, 0, 0))
     # A midday frame of a camera that moved by 8 px becomes the midday reference, registered on the anchor
-    bank.refresh(_shifted(scene, 8, 0), datetime(2026, 12, 15, 12, 30))
+    bank.refresh(_shifted(scene, 8, 0), datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc), *PARIS)
     assert bank.refs["midday"].offset[0] * W == pytest.approx(8, abs=0.5)
     # The slot is not refreshed again the same day
-    bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 15, 12, 45))
+    bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 15, 12, 10, tzinfo=timezone.utc), *PARIS)
     assert bank.refs["midday"].offset[0] * W == pytest.approx(8, abs=0.5)
-    # Outside its refresh hour, a slot that has a reference keeps it
-    bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 16, 13, 0))
+    # Far from the slot's time, a slot that has a reference keeps it
+    bank.refresh(_shifted(scene, 20, 0), datetime(2026, 12, 16, 13, 0, tzinfo=timezone.utc), *PARIS)
     assert bank.refs["midday"].day == datetime(2026, 12, 15).date()
 
     shift = bank.measure(_shifted(scene, 10, 3))
@@ -82,7 +92,7 @@ def test_bank_links_slot_references_to_the_anchor(fixed_cut):
 def test_bank_ignores_frames_that_match_nothing(fixed_cut):
     bank = ReferenceBank("key", _shifted(_scene(0), 0, 0))
     other = _shifted(_scene(1), 0, 0)
-    bank.refresh(other, datetime(2026, 12, 15, 12, 0))
+    bank.refresh(other, datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc), *PARIS)
     assert set(bank.refs) == {"anchor"}
     assert bank.measure(other) is None
 
