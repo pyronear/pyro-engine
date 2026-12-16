@@ -1190,8 +1190,9 @@ class Engine(Predictor):
             self.shift_banks[cam_key].top,
         )
 
-    def _measure_shift(self, cam_id: str, jpeg_bytes: bytes) -> Optional[Tuple[float, float, float]]:
-        """Shift of an alert frame from the reference image of its pose, None when unknown"""
+    def _measure_shift(self, cam_id: str, jpeg_bytes: bytes) -> Optional[Tuple[float, float, float, str]]:
+        """Shift of an alert frame from the reference image of its pose, with the key of that image, None when
+        unknown"""
         bank = self.shift_banks.get(cam_id)
         if bank is None:
             return None
@@ -1204,9 +1205,8 @@ class Engine(Predictor):
             logger.info("[%s] Camera shift: no reliable registration", cam_id)
             return None
         # A correlation, can exceed 1 by rounding on an identical frame
-        shift = (shift[0], shift[1], min(shift[2], 1.0))
         logger.info("[%s] Camera shift: dx %.4f dy %.4f (score %.2f)", cam_id, *shift)
-        return shift
+        return shift[0], shift[1], min(shift[2], 1.0), bank.key
 
     def _stage_alert(
         self,

@@ -829,12 +829,12 @@ def test_process_alerts_sends_camera_shift(tmp_path):
     engine._process_alerts()
     assert fake_client.create_detection.call_args.kwargs["shift"] is None
 
-    bank = MagicMock()
+    bank = MagicMock(key="1-ref.jpg")
     bank.measure.return_value = (0.01, -0.002, 0.8)
     engine.shift_banks[cam_id] = bank
     _stage_dummy_alert(engine, cam_id)
     engine._process_alerts()
-    assert fake_client.create_detection.call_args.kwargs["shift"] == (0.01, -0.002, 0.8)
+    assert fake_client.create_detection.call_args.kwargs["shift"] == (0.01, -0.002, 0.8, "1-ref.jpg")
     assert bank.measure.call_count == 1
 
 
@@ -897,8 +897,10 @@ def test_measure_shift_clamps_a_rounded_score(tmp_path):
     engine = Engine(cache_folder=str(tmp_path))
     buf = io.BytesIO()
     Image.new("RGB", (64, 36)).save(buf, format="JPEG")
-    engine.shift_banks["cam"] = MagicMock(measure=MagicMock(return_value=(0.0, 0.0, 1.000000027762005)))
-    assert engine._measure_shift("cam", buf.getvalue()) == (0.0, 0.0, 1.0)
+    engine.shift_banks["cam"] = MagicMock(
+        key="1-ref.jpg", measure=MagicMock(return_value=(0.0, 0.0, 1.000000027762005))
+    )
+    assert engine._measure_shift("cam", buf.getvalue()) == (0.0, 0.0, 1.0, "1-ref.jpg")
     engine.shift_banks["cam"].measure.return_value = (1.5, 0.0, 0.9)
     assert engine._measure_shift("cam", buf.getvalue()) is None
 

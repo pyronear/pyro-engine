@@ -1244,7 +1244,7 @@ requires-dist = [
 [[package]]
 name = "pyroclient"
 version = "0.2.0.dev0"
-source = { git = "https://github.com/pyronear/pyro-api.git?subdirectory=client&rev=6e916bec1f18251c30033daf982a4bfa49bfce1a#6e916bec1f18251c30033daf982a4bfa49bfce1a" }
+source = { git = "https://github.com/pyronear/pyro-api.git?subdirectory=client&rev=0f05f430835a56c9b5a34302981fb3f9e217a5b7#0f05f430835a56c9b5a34302981fb3f9e217a5b7" }
 dependencies = [
     { name = "requests" },
 ]
@@ -1293,7 +1293,7 @@ requires-dist = [
     { name = "onvif-zeep", specifier = ">=0.2.12" },
     { name = "pyro-camera-api-client", editable = "pyro_camera_api/client" },
     { name = "pyro-predictor", editable = "pyro-predictor" },
-    { name = "pyroclient", git = "https://github.com/pyronear/pyro-api.git?subdirectory=client&rev=6e916bec1f18251c30033daf982a4bfa49bfce1a" },
+    { name = "pyroclient", git = "https://github.com/pyronear/pyro-api.git?subdirectory=client&rev=0f05f430835a56c9b5a34302981fb3f9e217a5b7" },
     { name = "python-dotenv", specifier = "==1.2.2" },
     { name = "requests", specifier = ">=2.33.0,<3" },
 ]
