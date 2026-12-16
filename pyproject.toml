@@ -29,7 +29,7 @@ classifiers = [
 dependencies = [
     "requests>=2.33.0,<3",
     "python-dotenv==1.2.2",
-    "pyroclient @ git+https://github.com/pyronear/pyro-api.git@0f05f430835a56c9b5a34302981fb3f9e217a5b7#subdirectory=client",
+    "pyroclient @ git+https://github.com/pyronear/pyro-api.git@6b158895650b78ebb5ba3939c4efbc644340c002#subdirectory=client",
     "pyro_camera_api_client",
     "pyro_predictor",
     "onvif-zeep>=0.2.12",
