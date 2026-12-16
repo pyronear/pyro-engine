@@ -126,7 +126,7 @@ services:
           create_host_path: true
     # The json-file driver below is the single rotated log sink; nothing reads a log
     # file inside the container anymore.
-    command: python run.py --save_captured_frames ${SAVE_CAPTURED_FRAMES:-false} --backup-dir ${FRAMES_DIR:-/usr/src/app/mnt/usb/frames} --backup-size ${BACKUP_SIZE_MB:-80000}
+    command: python run.py --save_captured_frames ${SAVE_CAPTURED_FRAMES:-false} --backup-dir ${FRAMES_DIR:-/usr/src/app/mnt/usb/frames} --backup-size ${BACKUP_SIZE_MB:-80000} --jpeg_quality ${JPEG_QUALITY:-80}
     read_only: true
     cap_drop:
       - ALL
