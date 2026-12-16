@@ -128,6 +128,11 @@ frame, under 341 native pixels) is detected again on a native 1024x1024 crop of 
 position and score of the best crop detection overlapping it, or is dropped when there is none. Larger boxes, and
 cameras whose frame is not larger than the resized one, are left unchanged.
 
+Optional native frames for temporal validation: with `TEMPORAL_NATIVE_FRAMES=true` in `.env`, the temporal model
+scores the camera frame at its native size instead of the resized one, so the patch it cuts around small or distant
+smoke keeps its detail. Uploads to the API are unchanged. The temporal service then decodes up to 10 native frames per
+job, which costs more RAM and CPU.
+
 Optional native crops: with `NATIVE_CROPS=true` in `.env`, each alert frame goes out with a 1280x720 region of the
 camera frame at its native resolution around each box (a larger region resized to 1280x720 when the box does not
 fit), read from the captures the camera API keeps. The API cuts its detection crops from them and keeps them for
