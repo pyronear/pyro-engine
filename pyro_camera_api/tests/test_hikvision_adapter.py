@@ -250,3 +250,27 @@ def test_capture_falls_back_once_when_the_firmware_rejects_image_quality():
     assert cam.capture() is not None
     assert request.call_args_list[2].kwargs["params"] is None
     assert request.call_count == 3
+
+
+def test_capture_still_falls_back_when_a_concurrent_capture_cleared_the_params():
+    cam, _ = _make_cam({})
+    ok = _response(200)
+    ok.content = _jpeg()
+
+    def fake_request(*_args, **kwargs):
+        if kwargs.get("params"):
+            cam._snapshot_params = None  # another capture got its 400 first
+            return _response(400)
+        return ok
+
+    cam._request = MagicMock(side_effect=fake_request)
+    assert cam.capture() is not None
+    assert cam._request.call_count == 2
+
+
+def test_capture_passes_its_timeout_without_touching_the_shared_one():
+    cam, request = _snapshot_cam([200])
+    before = cam.timeout
+    cam.capture(timeout=5)
+    assert request.call_args.kwargs["timeout"] == 5.0
+    assert cam.timeout == before

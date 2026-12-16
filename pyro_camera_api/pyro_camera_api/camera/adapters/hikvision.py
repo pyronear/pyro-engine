@@ -401,16 +401,18 @@ class HikvisionCamera(BaseCamera, PTZMixin, FocusMixin):
             self.move_camera("ToPos", idx=int(patrol_id), speed=0)
             time.sleep(1)
 
-        old_timeout = self.timeout
-        self.timeout = float(timeout)
+        path = f"/ISAPI/Streaming/channels/{self.snapshot_channel}/picture"
+        headers = {"Accept": "image/jpeg"}
+        # Read once: a concurrent capture may clear it, this one must still fall back on its own 400.
+        params = self._snapshot_params
         try:
-            path = f"/ISAPI/Streaming/channels/{self.snapshot_channel}/picture"
-            resp = self._request("GET", path, headers={"Accept": "image/jpeg"}, params=self._snapshot_params)
-            if resp.status_code == 400 and self._snapshot_params:
+            resp = self._request("GET", path, headers=headers, params=params, timeout=float(timeout))
+            if resp.status_code == 400 and params:
                 # Firmware without imageQuality: fall back to the plain snapshot for good.
-                logger.warning("[%s] imageQuality not supported, using the default snapshot", self.ip_address)
+                if self._snapshot_params:
+                    logger.warning("[%s] imageQuality not supported, using the default snapshot", self.ip_address)
                 self._snapshot_params = None
-                resp = self._request("GET", path, headers={"Accept": "image/jpeg"})
+                resp = self._request("GET", path, headers=headers, timeout=float(timeout))
             if resp.status_code == 200 and resp.content:
                 return open_snapshot(resp.content)
             self._handle_response(resp)
@@ -418,8 +420,6 @@ class HikvisionCamera(BaseCamera, PTZMixin, FocusMixin):
         except requests.RequestException as exc:
             logger.error("[%s] Capture failed, %s", self.ip_address, exc)
             return None
-        finally:
-            self.timeout = old_timeout
 
     # ------------------------------------------------------------------
     # PTZ status
