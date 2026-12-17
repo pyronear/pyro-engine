@@ -147,6 +147,10 @@ class SystemController:
             self.last_autofocus = now
 
             for ip, cam in self.camera_data.items():
+                # A focus run lasts minutes: an operator may have started a maintenance meanwhile.
+                if self._maintenance_active():
+                    logger.info("Camera API in maintenance, stopping autofocus")
+                    return
                 if cam.get("type") != "static":
                     poses = cam.get("poses", [])
                     if not poses:

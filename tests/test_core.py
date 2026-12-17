@@ -70,6 +70,27 @@ def test_focus_finder_runs_hourly(mock_client_class, mock_engine, mock_camera_da
 
 
 @patch("pyroengine.core.PyroCameraAPIClient")
+def test_focus_finder_stops_when_maintenance_starts(mock_client_class, mock_engine):
+    camera_data = {
+        "192.168.1.1": {"name": "cam1", "type": "ptz", "poses": [1]},
+        "192.168.1.2": {"name": "cam2", "type": "ptz", "poses": [1]},
+    }
+    mock_client = mock_client_class.return_value
+    mock_client.get_maintenance.return_value = {"active": False}
+    controller = SystemController(mock_engine, camera_data, "http://fake.url")
+    controller.is_day = True
+
+    def focus(_ip, request_timeout):
+        # The operator starts a maintenance while the first camera is being focused
+        mock_client.get_maintenance.return_value = {"active": True}
+
+    mock_client.run_focus_optimization.side_effect = focus
+    controller.focus_finder()
+
+    mock_client.run_focus_optimization.assert_called_once()
+
+
+@patch("pyroengine.core.PyroCameraAPIClient")
 def test_focus_finder_ignores_static_only_site(mock_client_class, mock_engine, caplog):
     mock_client = mock_client_class.return_value
     camera_data = {"10.0.0.1": {"name": "cam1", "type": "static", "poses": [-1]}}
