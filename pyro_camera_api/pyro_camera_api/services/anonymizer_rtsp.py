@@ -69,6 +69,9 @@ class BoxStore:
 
 # ----------------------------- FFmpeg helpers -----------------------------
 
+# A stream joined mid-GOP decodes to green or grey frames until its first keyframe: drop them
+FROM_FIRST_KEYFRAME = "select=st(0\\,max(ld(0)\\,key))"
+
 
 def build_decoder_cmd(
     rtsp_url: str,
@@ -81,8 +84,12 @@ def build_decoder_cmd(
     low_delay: bool = True,
     discardcorrupt: bool = True,
     dec_threads: int = 2,
+    main: bool = False,
 ) -> List[str]:
+    """With `main`, the input is the camera main stream, decoded by the HEVC hardware decoder."""
     cmd: List[str] = ["ffmpeg"]
+    if main:
+        cmd += ["-hwaccel", "drm"]
     if analyzeduration is not None:
         cmd += ["-analyzeduration", str(analyzeduration)]
     if probesize is not None:
@@ -93,6 +100,10 @@ def build_decoder_cmd(
         cmd += ["-flags", "low_delay"]
     cmd += ["-use_wallclock_as_timestamps", "1", "-fflags", "+genpts"]
     cmd += ["-rtsp_transport", rtsp_transport, "-i", rtsp_url]
+    if main:
+        # wallclock timestamps: restart them at 0 after the dropped frames, or the constant
+        # frame rate output below rejects every frame
+        cmd += ["-vf", f"{FROM_FIRST_KEYFRAME},setpts=PTS-STARTPTS"]
     if dec_threads and dec_threads > 1:
         cmd += ["-threads", str(dec_threads), "-thread_type", "slice"]
     if fps and fps > 0:
@@ -291,6 +302,7 @@ class RTSPDecoderWorker:
         rtsp_transport: str = "tcp",
         dec_threads: int = 2,
         store: Optional[LastFrameStore] = None,
+        main: bool = False,
     ) -> None:
         self.width = width
         self.height = height
@@ -302,6 +314,7 @@ class RTSPDecoderWorker:
             fps=fps,
             rtsp_transport=rtsp_transport,
             dec_threads=dec_threads,
+            main=main,
         )
         self._store = store or LastFrameStore()
         self._stop = threading.Event()
@@ -562,7 +575,9 @@ class EncoderWorker:
                 next_deadline += self._interval
 
                 pkt = self._frames.get()
-                if pkt is None:
+                # The store is shared: right after a switch it still holds a frame of the previous
+                # stream, and one frame of another size shifts every later one in the raw pipe.
+                if pkt is None or pkt.array_bgr.shape[:2] != (self.height, self.width):
                     continue
 
                 frame = pkt.array_bgr.copy()
