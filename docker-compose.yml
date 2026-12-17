@@ -113,6 +113,8 @@ services:
       TEMPORAL_NATIVE_FRAMES: ${TEMPORAL_NATIVE_FRAMES:-false}
       NATIVE_CROPS: ${NATIVE_CROPS:-false}
       CAMERA_SHIFT: ${CAMERA_SHIFT:-false}
+      OCCLUSION_DX: ${OCCLUSION_DX:-0.02}
+      OCCLUSION_DY: ${OCCLUSION_DY:-0.005}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - ./data:/usr/src/app/data

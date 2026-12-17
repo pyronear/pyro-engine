@@ -142,7 +142,14 @@ Optional camera shift: with `CAMERA_SHIFT=true` in `.env`, the engine measures h
 its reference image (the first daily pose image pyro-api received) and sends it with the alerts (`shift_x`, `shift_y`,
 `shift_score`, and the key of the reference image as `shift_reference`). It keeps in RAM the reference image and one recent frame per slot of the day (morning, midday,
 evening: 1 h after sunrise, solar noon and 1 h before sunset at the camera's location, which the API gives; about
-0.5 MB per pose), each registered directly on the reference image. The masks are not moved yet: this only collects the measures. A pose has no shift until its first daily image.
+0.5 MB per pose), each registered directly on the reference image. A pose has no shift until its first daily image.
+
+The shift also moves the occlusion points of the pose: a point marks where a known smoke (chimney, factory) starts,
+placed on the reference image. When an event starts, the engine reads where its smoke starts on the raw boxes of its
+first 4 frames (the box edge that stays put, else the bottom-centre) and measures their shift. The event is dropped,
+never sent nor scored, when that start lies within `OCCLUSION_DX`, `OCCLUSION_DY` (default 0.02, 0.005 of the
+frame) of a point moved by the shift. Nothing is masked without `CAMERA_SHIFT`, when the shift of most of these
+frames does not agree, when they show more than one smoke, or for a point placed on an older reference image.
 Frames are registered below the skyline found once per pose by a sky segmentation model downloaded from Hugging
 Face (`pyronear/skyseg`); when it cannot be downloaded, the rows below 45 % of the height are used. The top 10 %
 and bottom 12 % of the image are never used: some cameras write their name and the date there, and this text, which
