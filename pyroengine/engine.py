@@ -23,6 +23,7 @@ from pyroclient import client
 from requests.exceptions import RequestException
 from requests.models import Response
 
+from pyroengine.occlusion import FIRST, MIN_FRAMES, agreed_shift, groups, matching_point, origin
 from pyroengine.registration import ReferenceBank
 from pyroengine.temporal_client import TemporalClient
 
@@ -120,8 +121,9 @@ class Engine(Predictor):
         save_detections_frames: Save all locally detection frames locally
         backup_folder: folder where saved frames go (default: <cache_folder>/backup). It is never created by
             the engine: when missing (e.g. unmounted USB key), frames are not saved
-        camera_shift: measure how much each pose moved from its reference image and send it with the alerts
-            (shadow mode: the masks are not moved)
+        camera_shift: measure how much each pose moved from its reference image and send it with the alerts,
+            and mask the events that start at an occlusion point of the pose (moved by that shift)
+        occlusion_tol: (x, y) distance, relative to the frame, from an occlusion point within which an event is masked
         kwargs: keyword args of Classifier
 
     Examples:
@@ -162,6 +164,7 @@ class Engine(Predictor):
         temporal_min_score: float = 0.2,
         crop_refine: bool = False,
         camera_shift: bool = False,
+        occlusion_tol: Tuple[float, float] = (0.02, 0.005),
         temporal_native_frames: bool = False,
         **kwargs: Any,  # ruff: ignore[any-type]
     ) -> None:
@@ -182,6 +185,7 @@ class Engine(Predictor):
         self.temporal_min_score = temporal_min_score
         self.crop_refine = crop_refine
         self.camera_shift = camera_shift
+        self.occlusion_tol = occlusion_tol
         # cam_key -> anchor and recent references of the pose, to measure the camera shift
         self.shift_banks: Dict[str, ReferenceBank] = {}
         # camera ip -> (lat, lon) from the API, to find the sun times of the bank's slots
@@ -245,8 +249,8 @@ class Engine(Predictor):
             state["event_crop_boxes"] = []
             self._init_temporal_state(state)
 
-        # Occlusion masks: cam_id -> dict of bboxes (keyed by mask id)
-        self.occlusion_masks: Dict[str, Dict[Any, Any]] = {}
+        # Occlusion points: cam_key -> {point id: (x, y, key of the reference image it was placed on)}
+        self.occlusion_points: Dict[str, Dict[str, Tuple[float, float, str]]] = {}
 
         # Restore pending alerts cache
         self._alerts: deque = deque(maxlen=cache_size)
@@ -258,6 +262,7 @@ class Engine(Predictor):
         state = super()._new_state()
         state["last_image_sent"] = None
         state["last_bbox_mask_fetch"] = None
+        state["masked"] = None  # without temporal scoring: whether the ongoing event is masked, None before it starts
         state["last_pose_image_sent"] = datetime.now()
         state["event_crop_boxes"] = []
         self._init_temporal_state(state)
@@ -291,6 +296,7 @@ class Engine(Predictor):
             "scored_window": 0,  # window length of the last verdict, 0 before the first one
             "tubes": [],  # [(xyxy box, probability)] of the last verdict, above temporal_min_score
             "bypass": False,  # fail open: frames go out unscored until a verdict is back
+            "masked": False,  # starts at an occlusion point: dropped, never scored
             "ended": False,
         }
         state["event_crop_boxes"] = event["crop_boxes"]  # the ongoing event's, for the context crops
@@ -317,6 +323,7 @@ class Engine(Predictor):
             event = self._new_event(state)
             events.append(event)
             entries = [e for e in entries if e[3] not in state["temporal_seen"]]
+            event["masked"] = self._masked(cam_key, entries)
         else:
             entries = entries[-1:]
         window = event["window"]
@@ -354,6 +361,10 @@ class Engine(Predictor):
 
         Returns True once the event ended and every frame of it was staged or dropped.
         """
+        if event["masked"]:
+            self._stage_event_frames(cam_key, cam_id, event, len(event["frames"]), None, drop=True)
+            self._prune_event(event)
+            return event["ended"]
         self._poll_verdict(cam_id, event)
         self._submit_window(cam_id, event)
         frames = event["frames"]
@@ -519,6 +530,7 @@ class Engine(Predictor):
         """
         state = self._states[cam_key]
         state["event_crop_boxes"] = []
+        state["masked"] = None
         window = state["last_predictions"]
         for i, entry in enumerate(window):
             if entry[4]:  # is_staged: belongs to the event that just ended
@@ -580,7 +592,7 @@ class Engine(Predictor):
         Args:
             frame: a PIL image
             cam_id: the name of the camera that sent this image
-            occlusion_bboxes: ignored — Engine manages occlusion masks internally via URL fetch
+            occlusion_bboxes: ignored — Engine fetches the occlusion points of each pose from the API
             frame_id: id of this capture for `native_crop_reader`, to send native crops with its alerts
             fake_pred: replace model prediction by another one for evaluation purposes, need to be given in onnx format:
                 fake_pred = [[x1, x2]
@@ -651,17 +663,15 @@ class Engine(Predictor):
                     try:
                         response = self.api_client[ip].list_pose_masks(pose_id)
                         response.raise_for_status()
-                        masks_data = response.json()
-                        bbox_mask_dict: Dict[Any, Any] = {}
-                        for mask_entry in masks_data:
-                            mask_str = mask_entry["mask"].strip("()")
-                            coords = tuple(float(c) for c in mask_str.split(","))
-                            bbox_mask_dict[str(mask_entry["id"])] = coords
-                        self.occlusion_masks[cam_key] = bbox_mask_dict
-                        logger.info("[%s] Downloaded %d occlusion masks", cam_key, len(bbox_mask_dict))
-                        logger.debug("[%s] Occlusion masks: %s", cam_key, bbox_mask_dict)
-                    except RequestException as e:
-                        logger.warning("[%s] Failed to fetch occlusion masks (pose %s): %s", cam_key, pose_id, e)
+                        points = {
+                            str(p["id"]): (float(p["x"]), float(p["y"]), str(p["reference_image"]))
+                            for p in response.json()
+                        }
+                        self.occlusion_points[cam_key] = points
+                        logger.info("[%s] Downloaded %d occlusion points", cam_key, len(points))
+                        logger.debug("[%s] Occlusion points: %s", cam_key, points)
+                    except (RequestException, ValueError, KeyError, TypeError) as e:  # an API still on box masks
+                        logger.warning("[%s] Failed to fetch occlusion points (pose %s): %s", cam_key, pose_id, e)
                     if self.camera_shift:
                         try:
                             response = self.api_client[ip].get_current_poses()
@@ -685,11 +695,10 @@ class Engine(Predictor):
 
         # Inference with ONNX
         if fake_pred is None:
-            bbox_mask_dict = self.occlusion_masks.get(cam_key, {})
             rgb_frame = frame if frame.mode == "RGB" else frame.convert("RGB")
-            preds = self.model(rgb_frame, bbox_mask_dict)
+            preds = self.model(rgb_frame)
             if self.crop_refine and original_frame.width > frame.width:
-                preds = self._refine_on_crops(original_frame, preds, bbox_mask_dict)
+                preds = self._refine_on_crops(original_frame, preds)
         else:
             if fake_pred.size == 0:
                 preds = np.empty((0, 5))
@@ -745,8 +754,55 @@ class Engine(Predictor):
         return float(conf)
 
     def _stage_event(self, cam_key: str, cam_id: str) -> None:
-        """Stage every not-yet-staged frame of the window as an alert, cropped at the event's fire locations."""
-        self._stage_frames(cam_key, cam_id, self._states[cam_key]["last_predictions"])
+        """Stage every not-yet-staged frame of the window as an alert, cropped at the event's fire locations, or
+        drop them when the event starts at an occlusion point (decided once, when the event starts)."""
+        state = self._states[cam_key]
+        if state["masked"] is None:
+            state["masked"] = self._masked(cam_key, [e for e in state["last_predictions"] if not e[4]])
+        self._stage_frames(cam_key, cam_id, state["last_predictions"], drop=state["masked"])
+
+    def _masked(self, cam_key: str, frames: list) -> bool:
+        """Whether the event whose first frames these are starts at an occlusion point of the pose.
+
+        Its start is read on the raw boxes of its first frames with one, which must all show a single smoke: an
+        event with two may hold a fire next to the known smoke. Points are moved by the shift of these frames from
+        the reference image they were placed on. Without a trusted shift, nothing is masked.
+        """
+        bank = self.shift_banks.get(cam_key)
+        if bank is None:
+            return False
+        points = {k: (x, y) for k, (x, y, ref) in self.occlusion_points.get(cam_key, {}).items() if ref == bank.key}
+        first = [e for e in frames if len(e[1])][:FIRST]
+        if not points or len(first) < MIN_FRAMES:
+            return False
+        boxes = [b[:4].tolist() for e in first for b in e[1]]
+        if len(groups(boxes)) > 1:
+            logger.info("[%s] Occlusion: several smokes, the event is not masked", cam_key)
+            return False
+        shifts = []
+        try:
+            for e in first:
+                shift = bank.measure(Image.open(io.BytesIO(e[5]))) if e[5] is not None else None
+                if shift is not None:
+                    shifts.append(shift[:2])
+        except Exception:  # masking is optional: it must never stop the alerts
+            logger.exception("[%s] Occlusion: shift measure failed", cam_key)
+            return False
+        shift = agreed_shift(shifts, len(first))
+        if shift is None:
+            logger.info("[%s] Occlusion: no trusted shift, the event is not masked", cam_key)
+            return False
+        start = origin(boxes)
+        point = matching_point(start, points, shift, self.occlusion_tol)
+        if point is not None:
+            logger.info(
+                "[%s] Event masked by occlusion point %s: starts at (%.3f, %.3f), shift (%.4f, %.4f)",
+                cam_key,
+                point,
+                *start,
+                *shift,
+            )
+        return point is not None
 
     def _stage_frames(
         self,
@@ -923,15 +979,12 @@ class Engine(Predictor):
             windows.append((box[0] / img_w, box[1] / img_h, box[2] / img_w, box[3] / img_h))
         return crops, windows
 
-    def _refine_on_crops(
-        self, frame: Image.Image, preds: np.ndarray, occlusion_bboxes: Optional[Dict[Any, Any]] = None
-    ) -> np.ndarray:
+    def _refine_on_crops(self, frame: Image.Image, preds: np.ndarray) -> np.ndarray:
         """Re-detect the top small boxes on a native REFINE_CROP crop of `frame`.
 
         Each refined box is replaced by the crop detection with the best IoU against it (position and score),
         or dropped when none overlaps it. Large boxes and boxes beyond REFINE_MAX_BOXES are kept unchanged. The
-        result keeps the classifier's guarantees: no overlapping boxes, none on an occlusion mask, most
-        confident first.
+        result keeps the classifier's guarantees: no overlapping boxes, most confident first.
         """
         w, h = frame.size
         out = []
@@ -960,11 +1013,7 @@ class Engine(Predictor):
         if not len(refined):
             return refined
         # Two nearby boxes can resolve to the same crop detection
-        refined = np.reshape(nms(refined), (-1, 5))[::-1]
-        if occlusion_bboxes:
-            masks = np.array([b[:4] for b in occlusion_bboxes.values()], dtype=refined.dtype)
-            refined = refined[box_iou(refined[:, :4], masks).max(axis=0) <= 0.1]
-        return refined
+        return np.reshape(nms(refined), (-1, 5))[::-1]
 
     def _build_context_crop(
         self, frame: Image.Image, preds: np.ndarray, extra_boxes: Optional[list] = None

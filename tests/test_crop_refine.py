@@ -16,10 +16,10 @@ class FakeModel:
         return self.preds
 
 
-def refine(preds, crop_preds, size=(3840, 2160), masks=None):
+def refine(preds, crop_preds, size=(3840, 2160)):
     engine = Engine.__new__(Engine)  # only the model is needed
     engine.model = FakeModel(crop_preds)
-    out = engine._refine_on_crops(Image.new("RGB", size), np.array(preds, dtype=np.float32), masks)
+    out = engine._refine_on_crops(Image.new("RGB", size), np.array(preds, dtype=np.float32))
     return out, engine.model.sizes
 
 
@@ -62,13 +62,6 @@ def test_boxes_resolving_to_the_same_crop_detection_are_merged():
     assert out.shape == (1, 5)
 
 
-def test_refined_boxes_on_an_occlusion_mask_are_dropped():
-    box, crop = [[0.49, 0.49, 0.51, 0.51, 0.3]], [[0.4, 0.4, 0.6, 0.6, 0.9]]
-    assert len(refine(box, crop)[0]) == 1
-    out, _ = refine(box, crop, masks={"1": (0.45, 0.45, 0.55, 0.55)})
-    assert out.shape == (0, 5)
-
-
 def test_output_is_sorted_by_confidence():
     large = [0.1, 0.1, 0.2, 0.15, 0.5]  # kept unchanged
     out, _ = refine([large, [0.49, 0.49, 0.51, 0.51, 0.3]], [[0.45, 0.45, 0.55, 0.55, 0.9]])
@@ -105,9 +98,7 @@ def test_predict_refines_only_when_enabled_and_the_frame_is_larger(tmp_path):
     calls = []
     for enabled in (True, False):
         engine = Engine(cache_folder=str(tmp_path), frame_size=(720, 1280), crop_refine=enabled)
-        engine._refine_on_crops = lambda frame, preds, _masks, enabled=enabled: (
-            calls.append((enabled, frame.size)) or preds
-        )
+        engine._refine_on_crops = lambda frame, preds, enabled=enabled: calls.append((enabled, frame.size)) or preds
         engine.predict(Image.new("RGB", (3840, 2160)))
         engine.predict(Image.new("RGB", (1280, 720)))  # no extra detail on this camera
     assert calls == [(True, (3840, 2160))]
