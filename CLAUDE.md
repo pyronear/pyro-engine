@@ -50,6 +50,7 @@ uv run --locked --group test pytest tests/test_engine.py -v
   - `rest.py` (`RestSnapshotCamera`, adapter `"rest"`/`"api"`) is a config-driven HTTP snapshot adapter for endpoints that need custom auth headers or return the image wrapped in JSON (base64 or nested URL), e.g. vigilant.cat. Header/URL values may reference env vars via `${VAR}`.
 - `camera/registry.py` tracks live camera instances and background threads
 - Background patrol loops run in `camera/patrol.py`
+- Maintenance: `POST /patrol/maintenance?minutes=60` (max 1440) stops every patrol and makes `start_patrol` answer 409 until `DELETE /patrol/maintenance` or expiry; the engine sees it on `GET /patrol/maintenance` and skips inference, autofocus and patrol restarts (pending alerts still go out). It is kept in memory, so a camera API restart ends it.
 - Routes under `api/`: cameras, control (PTZ), focus, patrol, stream, health
 - Captured frames are kept compressed, never decoded: `BaseCamera` holds the last `FRAME_BUFFER_SIZE` (16) captures of each pose as JPEG (the camera's own bytes when it sends a JPEG, else one encoding at quality 95), each with an id. `/cameras/latest_image` serves the last one as stored, `/cameras/frames` lists a pose's captures and `/cameras/frame` returns one by id or by position from the end (`index=-1` is the last one), resized to HD by default (`width`, `quality`), cut at native resolution with `crop`, or as stored with `original=true` (decoded on the fly). Adapters open camera answers with `open_snapshot`, which does not decode at full size.
 

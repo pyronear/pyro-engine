@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from pyro_camera_api.camera.patrol import (
     FAILURE_COUNT,
@@ -27,6 +28,18 @@ logger = logging.getLogger(__name__)
 # How long stop_patrol waits for the patrol thread to finish its in-flight camera call
 STOP_JOIN_TIMEOUT_S = 10.0
 
+# Maintenance: patrols stay stopped and the engine skips inference until this monotonic deadline.
+# In memory only, so a camera API restart ends it.
+MAINTENANCE_MAX_MINUTES = 24 * 60
+_maintenance_until = 0.0
+# Serializes the maintenance check in start_patrol with the start of a maintenance
+_patrol_lock = threading.Lock()
+
+
+def maintenance_remaining() -> float:
+    """Seconds left in the current maintenance, 0 when none is active."""
+    return max(0.0, _maintenance_until - time.monotonic())
+
 
 @router.post("/start_patrol")
 def start_patrol(camera_ip: str, request: Request):
@@ -39,6 +52,7 @@ def start_patrol(camera_ip: str, request: Request):
     Patrol will not start if:
     - the camera is unknown
     - a stream is currently active on the same camera (409 Conflict)
+    - a maintenance is active (409 Conflict)
     - a patrol thread is already running for the camera (idempotent response)
 
     Returns:
@@ -55,31 +69,35 @@ def start_patrol(camera_ip: str, request: Request):
             detail=f"Stream is running for {camera_ip}, patrol cannot start",
         )
 
-    # already running
-    if camera_ip in PATROL_THREADS and PATROL_THREADS[camera_ip].is_alive():
-        return {
-            "status": "already_running",
-            "camera_ip": camera_ip,
-            "loop_type": getattr(PATROL_THREADS[camera_ip], "_target").__name__,  # ruff: ignore[get-attr-with-constant]
-        }
+    with _patrol_lock:
+        if maintenance_remaining() > 0:
+            raise HTTPException(status_code=409, detail="Maintenance in progress, patrol cannot start")
 
-    stop_flag = threading.Event()
+        # already running
+        if camera_ip in PATROL_THREADS and PATROL_THREADS[camera_ip].is_alive():
+            return {
+                "status": "already_running",
+                "camera_ip": camera_ip,
+                "loop_type": getattr(PATROL_THREADS[camera_ip], "_target").__name__,  # ruff: ignore[get-attr-with-constant]
+            }
 
-    if getattr(cam, "cam_type", "static") == "ptz":
-        target_fn = patrol_loop
-        loop_type = "patrol"
-    else:
-        target_fn = static_loop
-        loop_type = "static"
+        stop_flag = threading.Event()
 
-    thread = threading.Thread(
-        target=target_fn,
-        args=(camera_ip, stop_flag),
-        daemon=True,
-    )
-    PATROL_THREADS[camera_ip] = thread
-    PATROL_FLAGS[camera_ip] = stop_flag
-    thread.start()
+        if getattr(cam, "cam_type", "static") == "ptz":
+            target_fn = patrol_loop
+            loop_type = "patrol"
+        else:
+            target_fn = static_loop
+            loop_type = "static"
+
+        thread = threading.Thread(
+            target=target_fn,
+            args=(camera_ip, stop_flag),
+            daemon=True,
+        )
+        PATROL_THREADS[camera_ip] = thread
+        PATROL_FLAGS[camera_ip] = stop_flag
+        thread.start()
 
     logger.info("[%s] Started %s loop", camera_ip, loop_type)
     return {"status": "started", "camera_ip": camera_ip, "loop_type": loop_type}
@@ -146,3 +164,43 @@ def patrol_status(camera_ip: str):
         "skip_until": int(SKIP_UNTIL.get(camera_ip, 0.0)),
         "recovery": recovery_status(camera_ip),
     }
+
+
+@router.post("/maintenance")
+def start_maintenance(minutes: int = Query(60, ge=1, le=MAINTENANCE_MAX_MINUTES)):
+    """
+    Stop every patrol and keep them stopped for `minutes`, for manual work on the cameras.
+
+    While it lasts, start_patrol answers 409 and the engine skips inference, autofocus and
+    patrol restarts. It ends on DELETE /patrol/maintenance, on expiry, or when the camera API
+    restarts. Calling it again resets the duration.
+
+    Returns:
+        JSON object with the remaining seconds and the stop status of each patrol.
+    """
+    global _maintenance_until
+    with _patrol_lock:
+        _maintenance_until = time.monotonic() + minutes * 60
+        flags = dict(PATROL_FLAGS)
+    # Signal every patrol first so their in-flight camera calls finish in parallel
+    for flag in flags.values():
+        flag.set()
+    patrols = {ip: stop_patrol(ip)["status"] for ip in flags}
+    logger.info("Maintenance started for %d min, patrols stopped", minutes)
+    return {"active": True, "remaining_s": int(maintenance_remaining()), "patrols": patrols}
+
+
+@router.delete("/maintenance")
+def stop_maintenance():
+    """End the maintenance. Patrols are not started here: the engine restarts them on its next round."""
+    global _maintenance_until
+    _maintenance_until = 0.0
+    logger.info("Maintenance ended")
+    return {"active": False, "remaining_s": 0}
+
+
+@router.get("/maintenance")
+def maintenance_status():
+    """Whether a maintenance is active and how many seconds it has left."""
+    remaining = maintenance_remaining()
+    return {"active": remaining > 0, "remaining_s": int(remaining)}

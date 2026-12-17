@@ -147,6 +147,10 @@ class SystemController:
             self.last_autofocus = now
 
             for ip, cam in self.camera_data.items():
+                # A focus run lasts minutes: an operator may have started a maintenance meanwhile.
+                if self._maintenance_active():
+                    logger.info("Camera API in maintenance, stopping autofocus")
+                    return
                 if cam.get("type") != "static":
                     poses = cam.get("poses", [])
                     if not poses:
@@ -199,6 +203,15 @@ class SystemController:
             logger.error("Could not fetch stream status: %s", e)
             return False
 
+    def _maintenance_active(self) -> bool:
+        """Return True while an operator holds the camera API in maintenance (POST /patrol/maintenance)."""
+        try:
+            return self.camera_api_client.get_maintenance().get("active") is True
+        except Exception as e:
+            # A camera API without the route has no maintenance: keep detecting.
+            logger.debug("Could not fetch maintenance status: %s", e)
+            return False
+
     def _read_native_crop(
         self, cam_id: str, frame_id: str, crop: Tuple[int, int, int, int], width: int
     ) -> Optional[bytes]:
@@ -231,6 +244,10 @@ class SystemController:
 
         if self._any_stream_active():
             logger.info("Stream detected, skipping inference on all cameras")
+            return
+
+        if self._maintenance_active():
+            logger.info("Camera API in maintenance, skipping inference, autofocus and patrol restarts")
             return
 
         start_ts = time.time()
@@ -460,15 +477,18 @@ class SystemController:
                     self.is_day = False
 
             else:
+                # Pending alerts still go out; the rest would move or restart the cameras.
+                maintenance = self._maintenance_active()
                 if len(self.engine._alerts) and send_alerts:
                     try:
                         self.engine._process_alerts()
                     except Exception:
                         logger.exception("Error processing alerts")
-                else:
+                elif not maintenance:
                     self.focus_finder()
 
-                self.check_and_restart_patrol()
+                if not maintenance:
+                    self.check_and_restart_patrol()
                 self.inference_loop()
 
                 loop_time = time.time() - start_ts
