@@ -425,6 +425,20 @@ class PyroCameraAPIClient:
         resp = self._request("GET", "/patrol/patrol_status", params=params)
         return resp.json()
 
+    def start_maintenance(self, minutes: int = 60, request_timeout: Optional[float] = 30.0) -> Dict[str, Any]:
+        """Stop all patrols and pause the engine for `minutes`; stopping the patrols can take 10 s."""
+        params = {"minutes": minutes}
+        resp = self._request("POST", "/patrol/maintenance", params=params, timeout=request_timeout)
+        return resp.json()
+
+    def stop_maintenance(self) -> Dict[str, Any]:
+        resp = self._request("DELETE", "/patrol/maintenance")
+        return resp.json()
+
+    def get_maintenance(self) -> Dict[str, Any]:
+        resp = self._request("GET", "/patrol/maintenance")
+        return resp.json()
+
     # ------------------------------------------------------------------
     # Stream
     # ------------------------------------------------------------------
