@@ -788,11 +788,16 @@ class Engine(Predictor):
         if bank is None:
             return None
         points = {k: (x, y) for k, (x, y, ref) in self.occlusion_points.get(cam_key, {}).items() if ref == bank.key}
-        first = [e for e in frames if len(e[1])][:FIRST]
+        seen = [e for e in frames if len(e[1])]
+        first = seen[:FIRST]
         if not points or len(first) < MIN_FRAMES:
             return None
         boxes = [b[:4].tolist() for e in first for b in e[1]]
-        if len(boxes) > len(first) or len(groups(boxes)) > 1:
+        track = boxes
+        for e in seen[FIRST:]:  # a longer lead-up: its later frames must follow the same smoke
+            later = [b[:4].tolist() for b in e[1]]
+            track = None if track is None or strays(later, track[-TRACK:]) else track + later
+        if len(boxes) > len(first) or len(groups(boxes)) > 1 or track is None:
             logger.info("[%s] Occlusion: several smokes, the event is not masked", cam_key)
             return None
         shifts = []
@@ -818,7 +823,7 @@ class Engine(Predictor):
                 *start,
                 *shift,
             )
-        return boxes if point is not None else None
+        return track[-TRACK:] if point is not None else None
 
     def _stage_frames(
         self,

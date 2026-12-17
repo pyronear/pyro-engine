@@ -51,9 +51,8 @@ def test_point_is_moved_by_the_shift():
 
 def _engine(tmp_path, points, key="ref.jpg", shift=(0.0, 0.0, 0.9), **kwargs):
     """A pose with these occlusion points (as the API lists them) and a reference bank measuring `shift`."""
-    engine = Engine(
-        cache_folder=str(tmp_path), conf_thresh=0.1, nb_consecutive_frames=6, cam_creds={CAM: ("token", 7)}, **kwargs
-    )
+    kwargs.setdefault("nb_consecutive_frames", 6)  # as in production
+    engine = Engine(cache_folder=str(tmp_path), conf_thresh=0.1, cam_creds={CAM: ("token", 7)}, **kwargs)
     api = MagicMock()
     api.list_pose_masks.return_value = MagicMock(json=MagicMock(return_value=points))
     engine.api_client = {"192.168.1.10": api}
@@ -145,4 +144,13 @@ def test_two_smokes_in_one_frame_are_not_masked_even_when_joined_later(tmp_path)
     _fire(engine, 1, TWO)
     _fire(engine, 1, wide)
     _fire(engine, 2)
+    assert engine._alerts
+
+
+def test_a_second_smoke_later_in_a_long_lead_up_is_not_masked(tmp_path):
+    engine = _engine(tmp_path, POINT, shift=(0.0, 0.01, 0.9), nb_consecutive_frames=10)
+    _fire(engine, 4)  # 4 of 10: not yet an event
+    assert not engine._states[CAM]["ongoing"]
+    _fire(engine, 1, TWO)
+    assert engine._states[CAM]["ongoing"]
     assert engine._alerts
