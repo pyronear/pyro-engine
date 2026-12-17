@@ -149,7 +149,8 @@ placed on the reference image. When an event starts, the engine reads where its 
 first 4 frames (the box edge that stays put, else the bottom-centre) and measures their shift. The event is dropped,
 never sent nor scored, when that start lies within `OCCLUSION_DX`, `OCCLUSION_DY` (default 0.02, 0.005 of the
 frame) of a point moved by the shift. Nothing is masked without `CAMERA_SHIFT`, when the shift of most of these
-frames does not agree, when they show more than one smoke, or for a point placed on an older reference image.
+frames does not agree, when they show more than one smoke, or for a point placed on an older reference image. A
+masked event is sent again from the first frame with a box away from its recent boxes: another smoke.
 Frames are registered below the skyline found once per pose by a sky segmentation model downloaded from Hugging
 Face (`pyronear/skyseg`); when it cannot be downloaded, the rows below 45 % of the height are used. The top 10 %
 and bottom 12 % of the image are never used: some cameras write their name and the date there, and this text, which

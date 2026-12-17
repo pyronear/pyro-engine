@@ -93,7 +93,7 @@ def test_event_starting_at_a_point_is_not_sent(tmp_path, points, key, pred, shif
 def test_the_decision_is_taken_once_per_event(tmp_path):
     engine = _engine(tmp_path, POINT, shift=(0.0, 0.01, 0.9))
     _fire(engine, 3)
-    assert engine._states[CAM]["masked"] is True
+    assert engine._states[CAM]["masked"]  # the boxes of the masked smoke
     engine.shift_banks[CAM].measure.return_value = (0.0, 0.0, 0.9)  # would no longer match
     _fire(engine, 2)
     assert not engine._alerts
@@ -114,3 +114,35 @@ def test_box_masks_of_an_older_api_are_ignored(tmp_path):
     engine = _engine(tmp_path, [{"id": 1, "mask": "(0.1,0.1,0.2,0.2)"}])
     _fire(engine, 1)
     assert CAM not in engine.occlusion_points
+
+
+FAR = np.array([[870.4, 870.4, 102.4, 102.4, 0.6]])  # [0.8, 0.8, 0.9, 0.9]
+
+
+@pytest.mark.parametrize("later", [TWO, FAR])
+def test_another_smoke_lifts_the_mask(tmp_path, later):
+    engine = _engine(tmp_path, POINT, shift=(0.0, 0.01, 0.9))
+    _fire(engine, 4)
+    assert not engine._alerts
+    _fire(engine, 1, later)
+    assert engine._states[CAM]["masked"] is False
+    assert len(engine._alerts) == 1  # the frames dropped before are not sent
+
+
+def test_another_smoke_starts_a_scored_event(tmp_path):
+    engine = _engine(tmp_path, POINT, shift=(0.0, 0.01, 0.9), temporal_api_url="http://localhost:8082")
+    engine.temporal = MagicMock()
+    _fire(engine, 4)
+    _fire(engine, 1, FAR)
+    new = engine._states[CAM]["temporal_events"][-1]  # the masked one ended and was dropped
+    assert not new["masked"]
+    assert len(new["frames"]) == 1
+
+
+def test_two_smokes_in_one_frame_are_not_masked_even_when_joined_later(tmp_path):
+    wide = np.array([[665.6, 665.6, 512.0, 512.0, 0.6]])  # [0.4, 0.4, 0.9, 0.9] covers both boxes of TWO
+    engine = _engine(tmp_path, POINT, shift=(0.0, 0.01, 0.9))
+    _fire(engine, 1, TWO)
+    _fire(engine, 1, wide)
+    _fire(engine, 2)
+    assert engine._alerts

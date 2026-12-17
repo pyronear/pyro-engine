@@ -13,12 +13,13 @@ the first frames of the event, from the box edge that stays put.
 from statistics import median, pstdev
 from typing import Dict, List, Optional, Sequence, Tuple
 
-__all__ = ["FIRST", "MIN_FRAMES", "agreed_shift", "groups", "matching_point", "origin"]
+__all__ = ["FIRST", "MIN_FRAMES", "TRACK", "agreed_shift", "groups", "matching_point", "origin", "strays"]
 
 FIRST = 4  # frames of an event that locate where its smoke starts: the plume drifts afterwards
 MIN_FRAMES = 3  # fewer boxes show no steady edge
 FIXED = 0.004  # side edges that move less than this belong to a box that stays put (5 px at 1280)
 AGREE = 0.002  # the shifts of most frames of an event lie this close to their median
+TRACK = 8  # recent boxes of a masked smoke that a box of the next frame must touch
 
 Box = Sequence[float]  # x1, y1, x2, y2, relative to the frame
 
@@ -35,6 +36,11 @@ def groups(boxes: Sequence[Box]) -> List[List[Box]]:
         found = [g for g in found if all(g is not other for other in linked)]
         found.append([b for g in linked for b in g] + [box])
     return found
+
+
+def strays(boxes: Sequence[Box], track: Sequence[Box]) -> bool:
+    """Whether a box overlaps none of the track: another smoke than the one followed."""
+    return any(not any(_overlap(box, other) for other in track) for box in boxes)
 
 
 def origin(boxes: Sequence[Box]) -> Tuple[float, float]:

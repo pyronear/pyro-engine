@@ -23,7 +23,7 @@ from pyroclient import client
 from requests.exceptions import RequestException
 from requests.models import Response
 
-from pyroengine.occlusion import FIRST, MIN_FRAMES, agreed_shift, groups, matching_point, origin
+from pyroengine.occlusion import FIRST, MIN_FRAMES, TRACK, agreed_shift, groups, matching_point, origin, strays
 from pyroengine.registration import ReferenceBank
 from pyroengine.temporal_client import TemporalClient
 
@@ -262,7 +262,9 @@ class Engine(Predictor):
         state = super()._new_state()
         state["last_image_sent"] = None
         state["last_bbox_mask_fetch"] = None
-        state["masked"] = None  # without temporal scoring: whether the ongoing event is masked, None before it starts
+        # Without temporal scoring: recent boxes of the ongoing event when it is masked, False when it is not,
+        # None before it starts
+        state["masked"] = None
         state["last_pose_image_sent"] = datetime.now()
         state["event_crop_boxes"] = []
         self._init_temporal_state(state)
@@ -296,7 +298,7 @@ class Engine(Predictor):
             "scored_window": 0,  # window length of the last verdict, 0 before the first one
             "tubes": [],  # [(xyxy box, probability)] of the last verdict, above temporal_min_score
             "bypass": False,  # fail open: frames go out unscored until a verdict is back
-            "masked": False,  # starts at an occlusion point: dropped, never scored
+            "masked": False,  # recent boxes when it starts at an occlusion point: dropped, never scored
             "ended": False,
         }
         state["event_crop_boxes"] = event["crop_boxes"]  # the ongoing event's, for the context crops
@@ -318,12 +320,15 @@ class Engine(Predictor):
             if event is not None:
                 event["ended"] = True
             return
+        if event is not None and event["masked"] and not self._keeps_mask(cam_key, event["masked"]):
+            event["ended"] = True  # another smoke appeared: it starts an event of its own
+            event = None
         entries = list(state["last_predictions"])
         if event is None:
             event = self._new_event(state)
             events.append(event)
             entries = [e for e in entries if e[3] not in state["temporal_seen"]]
-            event["masked"] = self._masked(cam_key, entries)
+            event["masked"] = self._masked(cam_key, entries) or False
         else:
             entries = entries[-1:]
         window = event["window"]
@@ -758,27 +763,38 @@ class Engine(Predictor):
         drop them when the event starts at an occlusion point (decided once, when the event starts)."""
         state = self._states[cam_key]
         if state["masked"] is None:
-            state["masked"] = self._masked(cam_key, [e for e in state["last_predictions"] if not e[4]])
-        self._stage_frames(cam_key, cam_id, state["last_predictions"], drop=state["masked"])
+            state["masked"] = self._masked(cam_key, [e for e in state["last_predictions"] if not e[4]]) or False
+        elif state["masked"] and not self._keeps_mask(cam_key, state["masked"]):
+            state["masked"] = False
+        self._stage_frames(cam_key, cam_id, state["last_predictions"], drop=bool(state["masked"]))
 
-    def _masked(self, cam_key: str, frames: list) -> bool:
-        """Whether the event whose first frames these are starts at an occlusion point of the pose.
+    def _keeps_mask(self, cam_key: str, track: list) -> bool:
+        """Whether the last frame of a masked event shows only its smoke, which then follows these boxes."""
+        boxes = [b[:4].tolist() for b in self._states[cam_key]["last_predictions"][-1][1]]
+        if strays(boxes, track):
+            logger.info("[%s] Occlusion: another smoke, the event is no longer masked", cam_key)
+            return False
+        track[:] = (track + boxes)[-TRACK:]
+        return True
 
-        Its start is read on the raw boxes of its first frames with one, which must all show a single smoke: an
-        event with two may hold a fire next to the known smoke. Points are moved by the shift of these frames from
-        the reference image they were placed on. Without a trusted shift, nothing is masked.
+    def _masked(self, cam_key: str, frames: list) -> Optional[list]:
+        """The boxes of the event whose first frames these are when it starts at an occlusion point of the pose.
+
+        Its start is read on the raw boxes of its first frames with one, which must all show a single smoke, one
+        box per frame: an event with two may hold a fire next to the known smoke. Points are moved by the shift of
+        these frames from the reference image they were placed on. Without a trusted shift, nothing is masked.
         """
         bank = self.shift_banks.get(cam_key)
         if bank is None:
-            return False
+            return None
         points = {k: (x, y) for k, (x, y, ref) in self.occlusion_points.get(cam_key, {}).items() if ref == bank.key}
         first = [e for e in frames if len(e[1])][:FIRST]
         if not points or len(first) < MIN_FRAMES:
-            return False
+            return None
         boxes = [b[:4].tolist() for e in first for b in e[1]]
-        if len(groups(boxes)) > 1:
+        if len(boxes) > len(first) or len(groups(boxes)) > 1:
             logger.info("[%s] Occlusion: several smokes, the event is not masked", cam_key)
-            return False
+            return None
         shifts = []
         try:
             for e in first:
@@ -787,11 +803,11 @@ class Engine(Predictor):
                     shifts.append(shift[:2])
         except Exception:  # masking is optional: it must never stop the alerts
             logger.exception("[%s] Occlusion: shift measure failed", cam_key)
-            return False
+            return None
         shift = agreed_shift(shifts, len(first))
         if shift is None:
             logger.info("[%s] Occlusion: no trusted shift, the event is not masked", cam_key)
-            return False
+            return None
         start = origin(boxes)
         point = matching_point(start, points, shift, self.occlusion_tol)
         if point is not None:
@@ -802,7 +818,7 @@ class Engine(Predictor):
                 *start,
                 *shift,
             )
-        return point is not None
+        return boxes if point is not None else None
 
     def _stage_frames(
         self,
