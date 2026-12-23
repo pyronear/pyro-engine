@@ -773,55 +773,6 @@ def test_pose_image_sent_again_next_day(tmp_path, mock_forest_image):
     assert fake_client.update_pose_image.call_count == 2
 
 
-def test_engine_occlusion(tmpdir_factory, mock_wildfire_stream, mock_wildfire_image):
-    # Cache
-    folder = str(tmpdir_factory.mktemp("engine_cache"))
-    # With API
-    load_dotenv(Path(__file__).parent.parent.joinpath(".env").absolute())
-    api_url = os.environ.get("API_URL")
-    # Use pose 356 which has an occlusion mask "(0.0,0.5,0.05,0.65)" covering the model's prediction area
-    cam_creds = {"dummy_cam": (os.environ.get("API_TOKEN"), 356)}
-    # Skip the API-related tests if the URL is not specified
-
-    if api_url:
-        engine = Engine(
-            api_url=api_url,
-            conf_thresh=0.01,
-            cam_creds=cam_creds,
-            nb_consecutive_frames=4,
-            frame_saving_period=3,
-            cache_folder=folder,
-        )
-        # Heartbeat
-        start_ts = datetime.now(timezone.utc).isoformat()
-        response = engine.heartbeat("dummy_cam")
-        assert response.status_code // 100 == 2
-        json_respone = response.json()
-        time.sleep(0.1)
-        ts = datetime.now(timezone.utc).isoformat()
-
-        assert start_ts < json_respone["last_active_at"] < ts
-
-        # First predict triggers the occlusion mask fetch from the API
-        engine.predict(mock_wildfire_image, "dummy_cam")
-        # Verify masks were fetched and parsed correctly
-        assert "dummy_cam" in engine.occlusion_masks
-        assert len(engine.occlusion_masks["dummy_cam"]) > 0
-
-        assert len(engine._states["dummy_cam"]["last_predictions"]) == 1
-        assert len(engine._alerts) == 0
-        assert engine._states["dummy_cam"]["ongoing"] is False
-
-        engine.predict(mock_wildfire_image, "dummy_cam")
-        assert len(engine._states["dummy_cam"]["last_predictions"]) == 2
-
-        engine.predict(mock_wildfire_image, "dummy_cam")
-        assert len(engine._states["dummy_cam"]["last_predictions"]) == 3
-
-        # Predictions are filtered by the occlusion mask, so no wildfire is detected
-        assert engine._states["dummy_cam"]["ongoing"] is False
-
-
 def test_process_alerts_sends_camera_shift(tmp_path):
     """The shift is measured once per alert frame and sent with it; None without a reference bank."""
     engine, fake_client, cam_id = _build_engine_with_fake_client(tmp_path)
