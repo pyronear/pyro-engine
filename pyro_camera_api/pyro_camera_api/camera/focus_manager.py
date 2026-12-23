@@ -11,13 +11,14 @@ minutes while holding the per-camera move lock. Live streaming has priority:
 stream startup sets the per-camera cancel event so a running search aborts at
 its next step and restores the pre-search focus, then waits for the move lock
 to be released before starting the pipeline, so the viewer never sees a
-focus sweep.
+focus sweep. A maintenance aborts the search too, and refuses new ones while it lasts.
 """
 
 from __future__ import annotations
 
 import logging
 
+from pyro_camera_api.camera import maintenance
 from pyro_camera_api.camera.registry import FOCUS_CANCEL_EVENTS, MOVE_LOCKS
 from pyro_camera_api.services.stream import is_camera_streaming
 
@@ -33,8 +34,8 @@ def stream_is_active(camera_id: str) -> bool:
 
 
 def focus_abort_requested(camera_id: str) -> bool:
-    """Combined abort predicate: stream start pending or stream active."""
-    if FOCUS_CANCEL_EVENTS[camera_id].is_set():
+    """Combined abort predicate: stream start pending, maintenance or stream active."""
+    if FOCUS_CANCEL_EVENTS[camera_id].is_set() or maintenance.remaining() > 0:
         return True
     return stream_is_active(camera_id)
 

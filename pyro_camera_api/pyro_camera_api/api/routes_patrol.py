@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
+from pyro_camera_api.camera import maintenance
 from pyro_camera_api.camera.patrol import (
     FAILURE_COUNT,
     SKIP_UNTIL,
@@ -18,7 +20,7 @@ from pyro_camera_api.camera.patrol import (
     patrol_loop,
     static_loop,
 )
-from pyro_camera_api.camera.registry import CAMERA_REGISTRY, PATROL_FLAGS, PATROL_THREADS
+from pyro_camera_api.camera.registry import CAMERA_REGISTRY, MOVE_LOCKS, PATROL_FLAGS, PATROL_THREADS
 from pyro_camera_api.camera.stuck_detector import recovery_status
 
 router = APIRouter()
@@ -26,6 +28,28 @@ logger = logging.getLogger(__name__)
 
 # How long stop_patrol waits for the patrol thread to finish its in-flight camera call
 STOP_JOIN_TIMEOUT_S = 10.0
+
+MAINTENANCE_MAX_MINUTES = 24 * 60
+# How long start_maintenance waits, for all cameras together, for patrols and autofocus to let go.
+# Below the 30 s timeout of the client's start_maintenance.
+MAINTENANCE_STOP_TIMEOUT_S = 20.0
+# Serializes the maintenance check in start_patrol with the start of a maintenance
+_patrol_lock = threading.Lock()
+
+
+def _wait_released(camera_ip: str, deadline: float) -> bool:
+    """Wait until neither the patrol nor a focus search drives the camera, False past the deadline."""
+    thread = PATROL_THREADS.get(camera_ip)
+    if thread is not None:
+        thread.join(max(0.0, deadline - time.monotonic()))
+        if thread.is_alive():
+            return False
+    # An aborted focus search holds the move lock until the lens is back on its previous position
+    lock = MOVE_LOCKS[camera_ip]
+    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        return False
+    lock.release()
+    return True
 
 
 @router.post("/start_patrol")
@@ -39,6 +63,7 @@ def start_patrol(camera_ip: str, request: Request):
     Patrol will not start if:
     - the camera is unknown
     - a stream is currently active on the same camera (409 Conflict)
+    - a maintenance is active (409 Conflict)
     - a patrol thread is already running for the camera (idempotent response)
 
     Returns:
@@ -55,31 +80,35 @@ def start_patrol(camera_ip: str, request: Request):
             detail=f"Stream is running for {camera_ip}, patrol cannot start",
         )
 
-    # already running
-    if camera_ip in PATROL_THREADS and PATROL_THREADS[camera_ip].is_alive():
-        return {
-            "status": "already_running",
-            "camera_ip": camera_ip,
-            "loop_type": getattr(PATROL_THREADS[camera_ip], "_target").__name__,  # ruff: ignore[get-attr-with-constant]
-        }
+    with _patrol_lock:
+        if maintenance.remaining() > 0:
+            raise HTTPException(status_code=409, detail="Maintenance in progress, patrol cannot start")
 
-    stop_flag = threading.Event()
+        # already running
+        if camera_ip in PATROL_THREADS and PATROL_THREADS[camera_ip].is_alive():
+            return {
+                "status": "already_running",
+                "camera_ip": camera_ip,
+                "loop_type": getattr(PATROL_THREADS[camera_ip], "_target").__name__,  # ruff: ignore[get-attr-with-constant]
+            }
 
-    if getattr(cam, "cam_type", "static") == "ptz":
-        target_fn = patrol_loop
-        loop_type = "patrol"
-    else:
-        target_fn = static_loop
-        loop_type = "static"
+        stop_flag = threading.Event()
 
-    thread = threading.Thread(
-        target=target_fn,
-        args=(camera_ip, stop_flag),
-        daemon=True,
-    )
-    PATROL_THREADS[camera_ip] = thread
-    PATROL_FLAGS[camera_ip] = stop_flag
-    thread.start()
+        if getattr(cam, "cam_type", "static") == "ptz":
+            target_fn = patrol_loop
+            loop_type = "patrol"
+        else:
+            target_fn = static_loop
+            loop_type = "static"
+
+        thread = threading.Thread(
+            target=target_fn,
+            args=(camera_ip, stop_flag),
+            daemon=True,
+        )
+        PATROL_THREADS[camera_ip] = thread
+        PATROL_FLAGS[camera_ip] = stop_flag
+        thread.start()
 
     logger.info("[%s] Started %s loop", camera_ip, loop_type)
     return {"status": "started", "camera_ip": camera_ip, "loop_type": loop_type}
@@ -146,3 +175,47 @@ def patrol_status(camera_ip: str):
         "skip_until": int(SKIP_UNTIL.get(camera_ip, 0.0)),
         "recovery": recovery_status(camera_ip),
     }
+
+
+@router.post("/maintenance")
+def start_maintenance(minutes: int = Query(60, ge=1, le=MAINTENANCE_MAX_MINUTES)):
+    """
+    Stop every patrol and keep them stopped for `minutes`, for manual work on the cameras.
+
+    A running autofocus search is aborted. While the maintenance lasts, start_patrol and
+    focus_finder answer 409 and the engine skips inference, autofocus and patrol restarts. It
+    ends on DELETE /patrol/maintenance, on expiry, or when the camera API restarts. Calling it
+    again resets the duration.
+
+    The watchdog of the Pi is not paused: a camera left unplugged for 20 to 30 min makes it
+    power-cycle the cameras and the router.
+
+    Returns:
+        JSON object with the remaining seconds and, for each camera, "stopped" or "stopping" if
+        its patrol or autofocus is still busy after the timeout.
+    """
+    with _patrol_lock:
+        maintenance.begin(minutes * 60)
+        flags = dict(PATROL_FLAGS)
+    # Signal every patrol first so their in-flight camera calls finish in parallel
+    for flag in flags.values():
+        flag.set()
+    deadline = time.monotonic() + MAINTENANCE_STOP_TIMEOUT_S
+    patrols = {ip: "stopped" if _wait_released(ip, deadline) else "stopping" for ip in flags}
+    logger.info("Maintenance started for %d min, patrols: %s", minutes, patrols)
+    return {"active": True, "remaining_s": int(maintenance.remaining()), "patrols": patrols}
+
+
+@router.delete("/maintenance")
+def stop_maintenance():
+    """End the maintenance. Patrols are not started here: the engine restarts them on its next round."""
+    maintenance.end()
+    logger.info("Maintenance ended")
+    return {"active": False, "remaining_s": 0}
+
+
+@router.get("/maintenance")
+def maintenance_status():
+    """Whether a maintenance is active and how many seconds it has left."""
+    remaining = maintenance.remaining()
+    return {"active": remaining > 0, "remaining_s": int(remaining)}

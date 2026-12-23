@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, HTTPException
 
+from pyro_camera_api.camera import maintenance
 from pyro_camera_api.camera.base import FocusAbortedError, FocusMixin, PTZMixin
 from pyro_camera_api.camera.focus_manager import focus_abort_requested, stream_is_active
 from pyro_camera_api.camera.protocols import FocusControl
@@ -123,7 +124,8 @@ def run_focus_optimization(camera_ip: str, save_images: bool = False):
     Live streaming has priority: the search is refused (409) while a stream is
     active, and a stream started mid-search aborts it (409). The per-camera
     move lock is held for the whole search so stream startup can wait for a
-    clean abort (409 when the camera is already busy).
+    clean abort (409 when the camera is already busy). A maintenance refuses and
+    aborts the search the same way.
     """
     update_command_time()
 
@@ -140,13 +142,16 @@ def run_focus_optimization(camera_ip: str, save_images: bool = False):
     if stream_is_active(camera_ip):
         raise HTTPException(status_code=409, detail="Stream active, focus optimization refused")
 
+    if maintenance.remaining() > 0:
+        raise HTTPException(status_code=409, detail="Maintenance in progress, focus optimization refused")
+
     lock = MOVE_LOCKS[camera_ip]
     if not lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Camera busy, focus optimization refused")
     try:
-        # Re-check under the lock: a stream may have started in between
+        # Re-check under the lock: a stream or a maintenance may have started in between
         if focus_abort_requested(camera_ip):
-            raise HTTPException(status_code=409, detail="Stream active, focus optimization refused")
+            raise HTTPException(status_code=409, detail="Stream or maintenance active, focus optimization refused")
 
         if isinstance(cam, PTZMixin):
             cam_poses = getattr(cam, "cam_poses", None)
@@ -163,7 +168,7 @@ def run_focus_optimization(camera_ip: str, save_images: bool = False):
             should_abort=lambda: focus_abort_requested(camera_ip),
         )
     except FocusAbortedError:
-        raise HTTPException(status_code=409, detail="Focus search aborted, stream has priority")
+        raise HTTPException(status_code=409, detail="Focus search aborted by a stream or a maintenance")
     finally:
         lock.release()
 

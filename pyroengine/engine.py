@@ -337,6 +337,35 @@ class Engine(Predictor):
                 # The service rejects degenerate boxes (rounded/clipped to zero width or height at the image edge)
                 window.append((self._frame_id(cam_key, ts), jpeg, [b for b in boxes if b[0] < b[2] and b[1] < b[3]]))
 
+    def _advance_events(self, cam_key: str, cam_id: str) -> None:
+        """Advance the camera's events, oldest first: a later one is scored meanwhile, but goes out after them."""
+        state = self._states[cam_key]
+        pending: list = []
+        for event in state["temporal_events"]:
+            if not self._advance_event(cam_key, cam_id, event, stage=not pending):
+                pending.append(event)
+        state["temporal_events"] = pending
+
+    def close_events(self) -> None:
+        """End the ongoing events and forget the detection window of every camera.
+
+        Alerts already staged still go out, and a closed event still gets its temporal verdict
+        (one too short to be scored is dropped, as any event that ends).
+        """
+        for state in self._states.values():
+            for event in state["temporal_events"]:
+                event["ended"] = True
+            state["last_predictions"].clear()
+            state["native_jpegs"].clear()
+            state["ongoing"] = False
+            state["event_crop_boxes"] = []
+
+    def advance_temporal_events(self) -> None:
+        """Read the pending temporal verdicts and stage their alerts without a new frame, while inference is paused."""
+        for cam_id, state in self._states.items():
+            if state["temporal_events"]:
+                self._advance_events(cam_id, cam_id)
+
     def _advance_event(self, cam_key: str, cam_id: str, event: Dict[str, Any], stage: bool = True) -> bool:
         """Read the event's verdict, submit its grown window, stage or drop what the verdict covers
         (with `stage`: an earlier event still unresolved holds the uploads of the later ones).
@@ -733,12 +762,7 @@ class Engine(Predictor):
                     self._stage_event(cam_key, cam_id)
             else:
                 self._track_event(cam_key)
-                # Oldest first: a later event is scored meanwhile, but goes out after the earlier ones
-                pending: list = []
-                for event in state["temporal_events"]:
-                    if not self._advance_event(cam_key, cam_id, event, stage=not pending):
-                        pending.append(event)
-                state["temporal_events"] = pending
+                self._advance_events(cam_key, cam_id)
         if self.temporal is None and not state["ongoing"]:
             self._end_event(cam_key)
 

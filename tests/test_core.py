@@ -70,6 +70,27 @@ def test_focus_finder_runs_hourly(mock_client_class, mock_engine, mock_camera_da
 
 
 @patch("pyroengine.core.PyroCameraAPIClient")
+def test_focus_finder_stops_when_maintenance_starts(mock_client_class, mock_engine):
+    camera_data = {
+        "192.168.1.1": {"name": "cam1", "type": "ptz", "poses": [1]},
+        "192.168.1.2": {"name": "cam2", "type": "ptz", "poses": [1]},
+    }
+    mock_client = mock_client_class.return_value
+    mock_client.get_maintenance.return_value = {"active": False}
+    controller = SystemController(mock_engine, camera_data, "http://fake.url")
+    controller.is_day = True
+
+    def focus(_ip, request_timeout):
+        # The operator starts a maintenance while the first camera is being focused
+        mock_client.get_maintenance.return_value = {"active": True}
+
+    mock_client.run_focus_optimization.side_effect = focus
+    controller.focus_finder()
+
+    mock_client.run_focus_optimization.assert_called_once()
+
+
+@patch("pyroengine.core.PyroCameraAPIClient")
 def test_focus_finder_ignores_static_only_site(mock_client_class, mock_engine, caplog):
     mock_client = mock_client_class.return_value
     camera_data = {"10.0.0.1": {"name": "cam1", "type": "static", "poses": [-1]}}
@@ -265,6 +286,73 @@ def test_inference_loop_skips_when_stream_active(mock_client_class, mock_engine,
 
     assert not mock_client.get_latest_image.called
     assert not mock_engine.predict.called
+
+
+@patch("pyroengine.core.PyroCameraAPIClient")
+def test_inference_loop_skips_during_maintenance(mock_client_class, mock_engine, mock_camera_data, tmp_path):
+    mock_client = mock_client_class.return_value
+    mock_client.get_stream_status.return_value = {"active_streams": 0}
+    mock_client.get_maintenance.return_value = {"active": True, "remaining_s": 600}
+    heartbeat = tmp_path / "heartbeat"
+
+    controller = SystemController(mock_engine, mock_camera_data, "http://fake.url", heartbeat_file=str(heartbeat))
+    controller.inference_loop()
+
+    assert heartbeat.exists()
+    assert not mock_client.get_latest_image.called
+    assert not mock_engine.predict.called
+    mock_engine.close_events.assert_called()
+    mock_engine.advance_temporal_events.assert_called()
+
+
+@patch("pyroengine.core.PyroCameraAPIClient")
+def test_maintenance_is_handled_while_a_stream_is_open(mock_client_class, mock_engine, mock_camera_data):
+    mock_client = mock_client_class.return_value
+    mock_client.get_stream_status.return_value = {"active_streams": 1}
+    mock_client.get_maintenance.return_value = {"active": True, "remaining_s": 600}
+    controller = SystemController(mock_engine, mock_camera_data, "http://fake.url")
+    mock_engine.reset_mock()
+
+    controller.inference_loop()
+
+    mock_engine.advance_temporal_events.assert_called_once()
+    assert not mock_engine.predict.called
+
+
+@patch("pyroengine.core.PyroCameraAPIClient")
+def test_maintenance_round_sends_alerts_but_leaves_cameras_alone(
+    mock_client_class, mock_engine, mock_camera_data, monkeypatch
+):
+    mock_client = mock_client_class.return_value
+    mock_client.get_stream_status.return_value = {"active_streams": 0}
+    mock_client.get_maintenance.return_value = {"active": True, "remaining_s": 600}
+    controller = SystemController(mock_engine, mock_camera_data, "http://fake.url")
+    mock_client.reset_mock()
+    mock_engine._alerts = [{"cam_id": "192.168.1.1_1"}]
+
+    class RoundEndError(Exception):
+        pass
+
+    def sleep(_s):
+        raise RoundEndError
+
+    monkeypatch.setattr("pyroengine.core.time.sleep", sleep)
+    with pytest.raises(RoundEndError):
+        controller.main_loop(period=30)
+
+    mock_engine._process_alerts.assert_called_once()
+    assert not mock_client.get_patrol_status.called
+    assert not mock_client.start_patrol.called
+    assert not mock_client.get_latest_image.called
+
+
+@patch("pyroengine.core.PyroCameraAPIClient")
+def test_maintenance_status_error_keeps_detecting(mock_client_class, mock_engine, mock_camera_data):
+    mock_client = mock_client_class.return_value
+    mock_client.get_maintenance.side_effect = requests.HTTPError("404 Not Found")
+    controller = SystemController(mock_engine, mock_camera_data, "http://fake.url")
+
+    assert controller._maintenance_active() is False
 
 
 @patch("pyroengine.core.PyroCameraAPIClient")
