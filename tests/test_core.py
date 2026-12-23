@@ -301,6 +301,7 @@ def test_inference_loop_skips_during_maintenance(mock_client_class, mock_engine,
     assert heartbeat.exists()
     assert not mock_client.get_latest_image.called
     assert not mock_engine.predict.called
+    mock_engine.advance_temporal_events.assert_called()
 
 
 @patch("pyroengine.core.PyroCameraAPIClient")

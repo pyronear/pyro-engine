@@ -572,3 +572,17 @@ def test_crop_boxes_are_frozen_on_capture_for_an_event_held_behind_another(tmp_p
     assert crop.top <= top
     assert right <= crop.right
     assert bottom <= crop.bottom
+
+
+def test_pending_verdict_is_read_without_a_new_frame(tmp_path):
+    """Maintenance: no frame comes in, the alert submitted just before still goes out."""
+    temporal = FakeTemporal([PENDING, done((BOX, 0.9))])
+    engine = _engine(tmp_path, temporal)
+    ids = _fire(engine)
+    engine.advance_temporal_events()
+    assert not engine._alerts
+    engine.advance_temporal_events()
+    assert _sent(engine) == ids
+    engine.advance_temporal_events()  # nothing new to submit or send
+    assert _sent(engine) == ids
+    assert len(temporal.submitted) == 1

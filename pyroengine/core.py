@@ -248,6 +248,11 @@ class SystemController:
 
         if self._maintenance_active():
             logger.info("Camera API in maintenance, skipping inference, autofocus and patrol restarts")
+            try:
+                # Verdicts are otherwise read by predict: a fire seen just before must not wait for the end
+                self.engine.advance_temporal_events()
+            except Exception:
+                logger.exception("Error reading pending temporal verdicts")
             return
 
         start_ts = time.time()
