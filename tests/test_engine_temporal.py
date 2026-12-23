@@ -586,3 +586,36 @@ def test_pending_verdict_is_read_without_a_new_frame(tmp_path):
     engine.advance_temporal_events()  # nothing new to submit or send
     assert _sent(engine) == ids
     assert len(temporal.submitted) == 1
+
+
+def test_closed_event_gets_its_verdict_and_is_not_extended(tmp_path):
+    """Maintenance: the camera may be reframed, so a later detection starts a new event."""
+    temporal = FakeTemporal([done((BOX, 0.9)), PENDING, PENDING])
+    engine = _engine(tmp_path, temporal)
+    before = _fire(engine)
+    engine.close_events()
+    engine.advance_temporal_events()
+    assert _sent(engine) == before
+    assert _state(engine)["temporal_events"] == []
+
+    _fire(engine, n=2)
+    assert not set(before) & {engine._frame_id(CAM, e[3]) for e in _event(engine)["frames"]}
+    assert not set(before) & {f for window in temporal.windows()[1:] for f in window}
+    assert _sent(engine) == before  # the new event waits for its own verdict
+
+
+def test_close_events_forgets_the_detection_window(tmp_path):
+    """Without temporal scoring: old boxes, relaxed threshold and crop boxes do not outlive the event."""
+    engine = _engine(tmp_path, None)
+    _fire(engine, n=2)
+    staged = len(engine._alerts)
+    assert staged
+    assert _state(engine)["ongoing"]
+    assert _state(engine)["event_crop_boxes"]
+
+    engine.close_events()
+    assert len(engine._alerts) == staged  # still to be sent
+    _quiet(engine)  # the old boxes would keep the event going
+    assert not _state(engine)["ongoing"]
+    assert _state(engine)["event_crop_boxes"] == []
+    assert len(engine._alerts) == staged

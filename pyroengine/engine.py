@@ -346,6 +346,20 @@ class Engine(Predictor):
                 pending.append(event)
         state["temporal_events"] = pending
 
+    def close_events(self) -> None:
+        """End the ongoing events and forget the detection window of every camera.
+
+        Alerts already staged still go out, and a closed event still gets its temporal verdict
+        (one too short to be scored is dropped, as any event that ends).
+        """
+        for state in self._states.values():
+            for event in state["temporal_events"]:
+                event["ended"] = True
+            state["last_predictions"].clear()
+            state["native_jpegs"].clear()
+            state["ongoing"] = False
+            state["event_crop_boxes"] = []
+
     def advance_temporal_events(self) -> None:
         """Read the pending temporal verdicts and stage their alerts without a new frame, while inference is paused."""
         for cam_id, state in self._states.items():

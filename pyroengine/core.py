@@ -242,17 +242,20 @@ class SystemController:
         # would not bring back an offline camera (the camera API reports those instead).
         self._write_heartbeat()
 
-        if self._any_stream_active():
-            logger.info("Stream detected, skipping inference on all cameras")
-            return
-
+        # Before the stream check: an operator may keep a live stream open while working on the camera
         if self._maintenance_active():
             logger.info("Camera API in maintenance, skipping inference, autofocus and patrol restarts")
             try:
+                # The operator may reframe the camera: frames from before and after must not be combined
+                self.engine.close_events()
                 # Verdicts are otherwise read by predict: a fire seen just before must not wait for the end
                 self.engine.advance_temporal_events()
             except Exception:
-                logger.exception("Error reading pending temporal verdicts")
+                logger.exception("Error closing the ongoing events")
+            return
+
+        if self._any_stream_active():
+            logger.info("Stream detected, skipping inference on all cameras")
             return
 
         start_ts = time.time()

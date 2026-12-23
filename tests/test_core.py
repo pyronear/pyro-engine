@@ -301,7 +301,22 @@ def test_inference_loop_skips_during_maintenance(mock_client_class, mock_engine,
     assert heartbeat.exists()
     assert not mock_client.get_latest_image.called
     assert not mock_engine.predict.called
+    mock_engine.close_events.assert_called()
     mock_engine.advance_temporal_events.assert_called()
+
+
+@patch("pyroengine.core.PyroCameraAPIClient")
+def test_maintenance_is_handled_while_a_stream_is_open(mock_client_class, mock_engine, mock_camera_data):
+    mock_client = mock_client_class.return_value
+    mock_client.get_stream_status.return_value = {"active_streams": 1}
+    mock_client.get_maintenance.return_value = {"active": True, "remaining_s": 600}
+    controller = SystemController(mock_engine, mock_camera_data, "http://fake.url")
+    mock_engine.reset_mock()
+
+    controller.inference_loop()
+
+    mock_engine.advance_temporal_events.assert_called_once()
+    assert not mock_engine.predict.called
 
 
 @patch("pyroengine.core.PyroCameraAPIClient")
