@@ -649,8 +649,12 @@ class Engine(Predictor):
                 self._states[cam_key]["last_image_sent"] = time.time()
                 ip = cam_id.split("_")[0]
                 if ip in self.api_client:
-                    response = self.api_client[ip].update_last_image(encoded_bytes)
-                    logger.debug("[%s] Periodical image response: %s", cam_id, response.text)
+                    try:
+                        response = self.api_client[ip].update_last_image(encoded_bytes)
+                        response.raise_for_status()
+                        logger.debug("[%s] Periodical image response: %s", cam_id, response.text)
+                    except RequestException as e:
+                        logger.warning("[%s] Periodical image upload failed: %s", cam_id, e)
 
             # Send one pose image per day at 12:00
             if isinstance(self.cam_creds, dict) and cam_id in self.cam_creds:
@@ -662,9 +666,14 @@ class Engine(Predictor):
                     ip = cam_id.split("_")[0]
                     if ip in self.api_client:
                         logger.info("[%s] Uploading daily pose image (pose %s)", cam_id, pose_id)
-                        self._states[cam_key]["last_pose_image_sent"] = now
-                        response = self.api_client[ip].update_pose_image(pose_id, encoded_bytes)
-                        logger.debug("[%s] Daily pose image response: %s", cam_id, response.text)
+                        try:
+                            response = self.api_client[ip].update_pose_image(pose_id, encoded_bytes)
+                            response.raise_for_status()
+                            # Only once it succeeded, so a failed upload is retried on the next frame
+                            self._states[cam_key]["last_pose_image_sent"] = now
+                            logger.debug("[%s] Daily pose image response: %s", cam_id, response.text)
+                        except RequestException as e:
+                            logger.warning("[%s] Daily pose image upload failed (pose %s): %s", cam_id, pose_id, e)
 
         # Update occlusion masks from API
         if (

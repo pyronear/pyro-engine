@@ -14,6 +14,7 @@ import pytest
 from dotenv import load_dotenv
 from PIL import Image
 from requests.exceptions import ReadTimeout, RequestException
+from requests.models import Response
 
 from pyroengine.engine import CONTEXT_MAX_SIDE, ContextCrop, Engine
 
@@ -770,6 +771,46 @@ def test_pose_image_sent_again_next_day(tmp_path, mock_forest_image):
 
     # Next day at noon: another send.
     _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 2, 12, 0, 5))
+    assert fake_client.update_pose_image.call_count == 2
+
+
+def _failed_upload(failure):
+    """Mock kwargs of an upload that times out or gets an error response from the API."""
+    if failure == "timeout":
+        return {"side_effect": ReadTimeout("slow api")}
+    response = Response()
+    response.status_code = 503
+    return {"return_value": response}
+
+
+@pytest.mark.parametrize("failure", ["timeout", "http_error"])
+def test_failed_last_image_upload_does_not_skip_analysis(tmp_path, mock_forest_image, caplog, failure):
+    clock = datetime(2026, 5, 1, 9, 0, 0)
+    engine, fake_client, cam_id = _build_engine_with_pose_stub(tmp_path, clock)
+    fake_client.update_last_image.configure_mock(**_failed_upload(failure))
+
+    _run_predict_at(engine, cam_id, mock_forest_image, clock)
+
+    fake_client.update_last_image.assert_called_once()
+    assert len(engine._states[cam_id]["last_predictions"]) == 1
+    assert "Periodical image upload failed" in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["timeout", "http_error"])
+def test_failed_pose_image_upload_is_retried_without_skipping_analysis(tmp_path, mock_forest_image, caplog, failure):
+    engine, fake_client, cam_id = _build_engine_with_pose_stub(tmp_path, datetime(2026, 5, 1, 9, 0, 0))
+    fake_client.update_pose_image.configure_mock(**_failed_upload(failure))
+
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 12, 0, 5))
+    assert fake_client.update_pose_image.call_count == 1
+    assert len(engine._states[cam_id]["last_predictions"]) == 1
+    assert "Daily pose image upload failed" in caplog.text
+
+    # The API is back: the image goes out on the next frame, then not again that day.
+    fake_client.update_pose_image.configure_mock(side_effect=None, return_value=MagicMock(text="ok"))
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 12, 1, 0))
+    assert fake_client.update_pose_image.call_count == 2
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 13, 0, 0))
     assert fake_client.update_pose_image.call_count == 2
 
 
