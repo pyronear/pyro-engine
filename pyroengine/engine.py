@@ -28,7 +28,8 @@ from pyroengine.temporal_client import TemporalClient
 
 __all__ = ["ContextCrop", "Engine"]
 
-# Client errors worth retrying later; every other 4xx is a permanent rejection of the payload.
+# Client errors worth retrying later; every other 4xx is a permanent rejection of the payload, except a 404
+# that does not come from the API (see Engine._is_api_404).
 RETRYABLE_STATUS = frozenset({408, 425, 429})
 # pyroclient refuses a detection with more boxes, so the whole frame would be dropped.
 MAX_UPLOAD_BBOXES = 5
@@ -1289,6 +1290,19 @@ class Engine(Predictor):
             "native": native,  # native crops and their windows, one per bbox, None when not sent
         })
 
+    @staticmethod
+    def _is_api_404(response: Response) -> bool:
+        """Whether the API wrote this 404, as opposed to the proxy in front of it.
+
+        The API explains its errors in a JSON `detail`. While its container is stopped or starting, the proxy
+        has no route to it and answers a plain text 404.
+        """
+        try:
+            body = response.json()
+        except ValueError:
+            return False
+        return isinstance(body, dict) and "detail" in body
+
     def _process_alerts(self) -> None:
         if self.cam_creds is not None:
             for _ in range(len(self._alerts)):
@@ -1336,7 +1350,11 @@ class Engine(Predictor):
                         shift=frame_info["shift"],
                     )
 
-                    if response.status_code >= 500 or response.status_code in RETRYABLE_STATUS:
+                    if (
+                        response.status_code >= 500
+                        or response.status_code in RETRYABLE_STATUS
+                        or (response.status_code == 404 and not self._is_api_404(response))
+                    ):
                         raise RequestException(f"API error {response.status_code}: {response.text}")
 
                     if 200 <= response.status_code < 300:

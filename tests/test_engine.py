@@ -14,6 +14,7 @@ import pytest
 from dotenv import load_dotenv
 from PIL import Image
 from requests.exceptions import ReadTimeout, RequestException
+from requests.models import Response
 
 from pyroengine.engine import CONTEXT_MAX_SIDE, ContextCrop, Engine
 
@@ -654,6 +655,48 @@ def test_process_alerts_keeps_alert_on_retryable_error(tmp_path, status_code):
     engine._process_alerts()
 
     assert len(engine._alerts) == 1
+
+
+def _http_response(status_code, body):
+    """A real response: a MagicMock would not fail to decode a body that is not JSON."""
+    response = Response()
+    response.status_code = status_code
+    response._content = body
+    return response
+
+
+@pytest.mark.parametrize("body", [b"404 page not found\n", b"", b"null", b"{}"])
+def test_process_alerts_keeps_alerts_when_the_proxy_answers_404(tmp_path, body):
+    """While the API container restarts, the proxy in front of it answers 404 itself: the alerts must wait."""
+    engine, fake_client, cam_id = _build_engine_with_fake_client(tmp_path)
+    _stage_dummy_alert(engine, cam_id)
+    _stage_dummy_alert(engine, cam_id, "2026-07-21T12:00:01.000000+00:00")
+
+    fake_client.create_detection.return_value = _http_response(404, body)
+    engine._process_alerts()
+    assert fake_client.create_detection.call_count == 1
+    assert len(engine._alerts) == 2
+
+    fake_client.create_detection.return_value = _http_response(201, b'{"id": 1}')
+    engine._process_alerts()
+    assert fake_client.create_detection.call_count == 3
+    assert len(engine._alerts) == 0
+
+
+def test_process_alerts_drops_alert_when_the_api_answers_404(tmp_path):
+    """A 404 written by the API (deleted pose) is final and must not block the alerts behind it."""
+    engine, fake_client, cam_id = _build_engine_with_fake_client(tmp_path)
+    fake_client.create_detection.side_effect = [
+        _http_response(404, b'{"detail": "Table Pose has no corresponding entry."}'),
+        _http_response(201, b'{"id": 1}'),
+    ]
+    _stage_dummy_alert(engine, cam_id)
+    _stage_dummy_alert(engine, cam_id, "2026-07-21T12:00:01.000000+00:00")
+
+    engine._process_alerts()
+
+    assert fake_client.create_detection.call_count == 2
+    assert len(engine._alerts) == 0
 
 
 def test_heartbeat_once_per_camera_per_period(tmp_path, mock_forest_image):
