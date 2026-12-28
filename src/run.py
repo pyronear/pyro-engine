@@ -91,6 +91,7 @@ def main(args):
         temporal_api_url=temporal_api_url,
         crop_refine=os.environ.get("CROP_REFINE", "").lower() in {"1", "true", "yes"},
         camera_shift=os.environ.get("CAMERA_SHIFT", "").lower() in {"1", "true", "yes"},
+        occlusion_tol=(float(os.environ.get("OCCLUSION_DX") or 0.02), float(os.environ.get("OCCLUSION_DY") or 0.005)),
         temporal_native_frames=os.environ.get("TEMPORAL_NATIVE_FRAMES", "").lower() in {"1", "true", "yes"},
     )
 
