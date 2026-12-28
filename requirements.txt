@@ -111,5 +111,5 @@ typing-extensions==4.15.0
     #   huggingface-hub
 urllib3==2.8.0
     # via requests
-zeep==4.3.3
+zeep==5.0.0
     # via onvif-zeep
