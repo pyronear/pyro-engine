@@ -69,6 +69,11 @@ class BoxStore:
 
 # ----------------------------- FFmpeg helpers -----------------------------
 
+# ffmpeg exits when the camera sends nothing for this long (microseconds), instead of hanging
+RTSP_TIMEOUT_US = 5_000_000
+# Pause before relaunching an ffmpeg that ended while its stream is still wanted
+RESTART_PAUSE_S = 2.0
+
 
 def build_decoder_cmd(
     rtsp_url: str,
@@ -82,7 +87,7 @@ def build_decoder_cmd(
     discardcorrupt: bool = True,
     dec_threads: int = 2,
 ) -> List[str]:
-    cmd: List[str] = ["ffmpeg"]
+    cmd: List[str] = ["ffmpeg", "-loglevel", "warning", "-nostats"]
     if analyzeduration is not None:
         cmd += ["-analyzeduration", str(analyzeduration)]
     if probesize is not None:
@@ -92,7 +97,7 @@ def build_decoder_cmd(
     if low_delay:
         cmd += ["-flags", "low_delay"]
     cmd += ["-use_wallclock_as_timestamps", "1", "-fflags", "+genpts"]
-    cmd += ["-rtsp_transport", rtsp_transport, "-i", rtsp_url]
+    cmd += ["-timeout", str(RTSP_TIMEOUT_US), "-rtsp_transport", rtsp_transport, "-i", rtsp_url]
     if dec_threads and dec_threads > 1:
         cmd += ["-threads", str(dec_threads), "-thread_type", "slice"]
     if fps and fps > 0:
@@ -213,7 +218,7 @@ def log_ffmpeg_stderr(proc: subprocess.Popen[bytes], name: str) -> None:
     for line in iter(proc.stderr.readline, b""):
         if not line:
             break
-        logger.debug("[ffmpeg %s] %s", name, line.decode(errors="ignore").rstrip())
+        logger.warning("[ffmpeg %s] %s", name, line.decode(errors="ignore").rstrip())
 
 
 class FPSMeter:
@@ -322,6 +327,10 @@ class RTSPDecoderWorker:
 
     def stop(self) -> None:
         self._stop.set()
+        # Unblocks a read or write stuck on an ffmpeg that no longer moves
+        proc = self._proc
+        if proc:
+            proc.terminate()
         if self._thread:
             self._thread.join(timeout=3)
 
@@ -354,33 +363,35 @@ class RTSPDecoderWorker:
     def _run(self) -> None:
         buffer = bytearray(self.frame_bytes)
         view = memoryview(buffer)
-        try:
-            self._open()
-            assert self._proc
-            assert self._proc.stdout
-            dec_out: io.BufferedReader = cast(io.BufferedReader, self._proc.stdout)
+        # ffmpeg ends when the camera drops or stalls: relaunch it until the stream is stopped
+        while not self._stop.is_set():
+            try:
+                self._open()
+                assert self._proc
+                assert self._proc.stdout
+                dec_out: io.BufferedReader = cast(io.BufferedReader, self._proc.stdout)
 
-            while not self._stop.is_set():
-                n = 0
-                while n < self.frame_bytes and not self._stop.is_set():
-                    m = dec_out.readinto(view[n:])
-                    if not m:
-                        logger.warning("Decoder ended")
-                        self._stop.set()
+                while not self._stop.is_set():
+                    n = 0
+                    while n < self.frame_bytes and not self._stop.is_set():
+                        m = dec_out.readinto(view[n:])
+                        if not m:
+                            break
+                        n += m
+                    if n < self.frame_bytes:
                         break
-                    n += m
-                if n < self.frame_bytes:
-                    break
 
-                frame = np.frombuffer(buffer, dtype=np.uint8).reshape((self.height, self.width, 3))
-                self._store.update(frame)
-                self._fps.tick()
+                    frame = np.frombuffer(buffer, dtype=np.uint8).reshape((self.height, self.width, 3))
+                    self._store.update(frame)
+                    self._fps.tick()
 
-        except BaseException as e:
-            logger.error("Decoder worker error: %s", e)
-        finally:
-            self._close()
-            logger.info("Decoder stopped")
+            except Exception as e:
+                logger.error("Decoder worker error: %s", e)
+            finally:
+                self._close()
+            if not self._stop.wait(RESTART_PAUSE_S):
+                logger.warning("Decoder ended, restarting")
+        logger.info("Decoder stopped")
 
 
 class AnonymizerWorker:
@@ -513,6 +524,10 @@ class EncoderWorker:
 
     def stop(self) -> None:
         self._stop.set()
+        # Unblocks a read or write stuck on an ffmpeg that no longer moves
+        proc = self._proc
+        if proc:
+            proc.terminate()
         if self._thread:
             self._thread.join(timeout=3)
 
@@ -548,43 +563,49 @@ class EncoderWorker:
         self._proc = None
 
     def _run(self) -> None:
-        try:
-            self._open()
-            assert self._proc
-            assert self._proc.stdin
-            enc_in = self._proc.stdin
+        started = time.time()
+        # ffmpeg ends when the SRT link drops: relaunch it until the stream is stopped
+        while not self._stop.is_set():
+            try:
+                self._open()
+                assert self._proc
+                assert self._proc.stdin
+                enc_in = self._proc.stdin
 
-            next_deadline = time.time()
-            while not self._stop.is_set():
-                now = time.time()
-                if now < next_deadline:
-                    time.sleep(next_deadline - now)
-                next_deadline += self._interval
+                next_deadline = time.time()
+                while not self._stop.is_set():
+                    now = time.time()
+                    if now < next_deadline:
+                        time.sleep(next_deadline - now)
+                    next_deadline += self._interval
 
-                pkt = self._frames.get()
-                if pkt is None:
-                    continue
+                    pkt = self._frames.get()
+                    # The store is shared: until the decoder delivers, it holds the last frame of
+                    # the previous stream, possibly from another camera
+                    if pkt is None or pkt.ts < started:
+                        continue
 
-                frame = pkt.array_bgr.copy()
-                boxes, ts_src = self._boxes.get()
-                if boxes and ts_src <= pkt.ts + 0.5:
-                    paint_black(frame, boxes)
+                    frame = pkt.array_bgr.copy()
+                    boxes, ts_src = self._boxes.get()
+                    if boxes and ts_src <= pkt.ts + 0.5:
+                        paint_black(frame, boxes)
 
-                try:
-                    wrote = enc_in.write(frame.tobytes())
-                    self._fps.tick()
-                    if wrote is None or wrote == 0:
-                        raise BrokenPipeError("encoder write returned zero")
-                except BrokenPipeError:
-                    logger.warning("Encoder pipe closed")
-                    self._stop.set()
-                    break
+                    try:
+                        wrote = enc_in.write(frame.tobytes())
+                        self._fps.tick()
+                        if wrote is None or wrote == 0:
+                            raise BrokenPipeError("encoder write returned zero")
+                    except BrokenPipeError:
+                        logger.warning("Encoder pipe closed")
+                        break
 
-        except BaseException as e:
-            logger.error("Encoder worker error: %s", e)
-        finally:
-            self._close()
-            logger.info("Encoder stopped")
+            except Exception as e:
+                logger.error("Encoder worker error: %s", e)
+            finally:
+                self._close()
+            if not self._stop.wait(RESTART_PAUSE_S):
+                logger.warning("Encoder ended, restarting")
+        logger.info("Encoder stopped")
 
 
 # ----------------------------- Runner -----------------------------

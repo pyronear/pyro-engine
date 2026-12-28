@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import logging
-import subprocess
-import threading
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -19,13 +17,13 @@ from pyro_camera_api.services.anonymizer_rtsp import EncoderWorker, RTSPDecoderW
 from pyro_camera_api.services.stream import (
     STREAM_LOCK,
     Pipeline,
+    RestreamProcess,
     build_ffmpeg_restream_cmd,
     get_processes,
     get_stores,
     get_workers,
     is_pipeline_running,
     is_process_running,
-    log_ffmpeg_output,
     save_pre_stream_zoom,
     stop_any_running_stream,
 )
@@ -136,9 +134,7 @@ def start_stream(camera_ip: str, request: Request):
             cmd = build_ffmpeg_restream_cmd(input_url=input_url, output_url=output_url)
             logger.info("[%s] Starting ffmpeg restream to %s", camera_ip, output_url)
             logger.debug("[%s] ffmpeg command: %s", camera_ip, " ".join(redact_url(part) for part in cmd))
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            procs[camera_ip] = proc
-            threading.Thread(target=log_ffmpeg_output, args=(proc, camera_ip), daemon=True).start()
+            procs[camera_ip] = RestreamProcess(cmd, camera_ip)
 
             return {
                 "message": f"Stream started for {camera_ip}",
