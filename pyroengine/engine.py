@@ -72,6 +72,9 @@ CROP_PADDING = 0.20
 # After a failed frame save (key unplugged, I/O error), wait this long before touching the backup folder again:
 # with the systemd automount each probe of a missing key can block for the device timeout (10 s).
 BACKUP_RETRY_PERIOD = 300
+# After a failed upload of the daily pose image, wait this long before trying it again: with the API down each
+# try can block the loop for the client timeout (10 s), and a rejected image would be sent again on every frame.
+POSE_IMAGE_RETRY_PERIOD = 600
 # JPEG quality of the uploaded 224x224 detection crop: a bit lower when it was downscaled from a
 # larger region, a bit higher for small crops kept near native size (still without chroma subsampling).
 CROP_JPEG_QUALITY_LARGE = 90
@@ -242,6 +245,7 @@ class Engine(Predictor):
             state["last_image_sent"] = None
             state["last_bbox_mask_fetch"] = None
             state["last_pose_image_sent"] = init_now
+            state["last_pose_image_failure"] = None
             state["event_crop_boxes"] = []
             self._init_temporal_state(state)
 
@@ -259,6 +263,7 @@ class Engine(Predictor):
         state["last_image_sent"] = None
         state["last_bbox_mask_fetch"] = None
         state["last_pose_image_sent"] = datetime.now()
+        state["last_pose_image_failure"] = None
         state["event_crop_boxes"] = []
         self._init_temporal_state(state)
         return state
@@ -661,7 +666,9 @@ class Engine(Predictor):
                 now = datetime.now()
                 today_noon = now.replace(hour=12, minute=0, second=0, microsecond=0)
                 last_pose_sent = self._states[cam_key]["last_pose_image_sent"]
-                if now >= today_noon and last_pose_sent < today_noon:
+                last_failure = self._states[cam_key]["last_pose_image_failure"]
+                can_try = last_failure is None or (now - last_failure).total_seconds() >= POSE_IMAGE_RETRY_PERIOD
+                if now >= today_noon and last_pose_sent < today_noon and can_try:
                     _, pose_id = self.cam_creds[cam_id]
                     ip = cam_id.split("_")[0]
                     if ip in self.api_client:
@@ -669,10 +676,11 @@ class Engine(Predictor):
                         try:
                             response = self.api_client[ip].update_pose_image(pose_id, encoded_bytes)
                             response.raise_for_status()
-                            # Only once it succeeded, so a failed upload is retried on the next frame
+                            # Only once it succeeded, so a failed upload is retried after POSE_IMAGE_RETRY_PERIOD
                             self._states[cam_key]["last_pose_image_sent"] = now
                             logger.debug("[%s] Daily pose image response: %s", cam_id, response.text)
                         except RequestException as e:
+                            self._states[cam_key]["last_pose_image_failure"] = now
                             logger.warning("[%s] Daily pose image upload failed (pose %s): %s", cam_id, pose_id, e)
 
         # Update occlusion masks from API

@@ -806,12 +806,23 @@ def test_failed_pose_image_upload_is_retried_without_skipping_analysis(tmp_path,
     assert len(engine._states[cam_id]["last_predictions"]) == 1
     assert "Daily pose image upload failed" in caplog.text
 
-    # The API is back: the image goes out on the next frame, then not again that day.
+    # No second try right after the failure, but the frames are still analysed.
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 12, 10, 4))
+    assert fake_client.update_pose_image.call_count == 1
+    assert len(engine._states[cam_id]["last_predictions"]) == 2
+
+    # Once the delay has passed it tries again, and a new failure starts a new delay.
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 12, 10, 5))
+    assert fake_client.update_pose_image.call_count == 2
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 12, 20, 4))
+    assert fake_client.update_pose_image.call_count == 2
+
+    # The API is back: the image goes out on the next try, then not again that day.
     fake_client.update_pose_image.configure_mock(side_effect=None, return_value=MagicMock(text="ok"))
-    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 12, 1, 0))
-    assert fake_client.update_pose_image.call_count == 2
+    _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 12, 20, 5))
+    assert fake_client.update_pose_image.call_count == 3
     _run_predict_at(engine, cam_id, mock_forest_image, datetime(2026, 5, 1, 13, 0, 0))
-    assert fake_client.update_pose_image.call_count == 2
+    assert fake_client.update_pose_image.call_count == 3
 
 
 def test_engine_occlusion(tmpdir_factory, mock_wildfire_stream, mock_wildfire_image):
