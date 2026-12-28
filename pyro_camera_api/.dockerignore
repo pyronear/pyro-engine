@@ -4,6 +4,7 @@
 !pyproject.toml
 !pyro_camera_api
 !pyro_camera_api/**
+!raspberrypi-archive-keyring.gpg
 **/__pycache__
 **/*.py[cod]
 **/.venv
