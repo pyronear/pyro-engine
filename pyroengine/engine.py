@@ -20,6 +20,7 @@ from PIL import Image
 from pyro_predictor import Predictor
 from pyro_predictor.utils import box_iou, nms
 from pyroclient import client
+from pyroclient.exceptions import HTTPRequestError
 from requests.exceptions import RequestException
 from requests.models import Response
 
@@ -73,6 +74,9 @@ CROP_PADDING = 0.20
 # After a failed frame save (key unplugged, I/O error), wait this long before touching the backup folder again:
 # with the systemd automount each probe of a missing key can block for the device timeout (10 s).
 BACKUP_RETRY_PERIOD = 300
+# Without the API at startup, wait this long before the next try, twice as long after each failure.
+API_RETRY_PERIOD = 10
+API_RETRY_PERIOD_MAX = 60
 # JPEG quality of the uploaded 224x224 detection crop: a bit lower when it was downscaled from a
 # larger region, a bit higher for small crops kept near native size (still without chroma subsampling).
 CROP_JPEG_QUALITY_LARGE = 90
@@ -98,6 +102,19 @@ class ContextCrop:
     bottom: int
     full_w: int
     full_h: int
+
+
+def connect_camera(token: str, api_url: str) -> Optional[client.Client]:
+    """API client of a camera, or None if the API does not answer. Raises if retrying cannot fix it (refused token)."""
+    try:
+        return client.Client(token, api_url)
+    except (HTTPRequestError, RequestException, ValueError) as e:
+        refused = isinstance(e, HTTPRequestError) and e.status_code < 500 and e.status_code not in RETRYABLE_STATUS
+        # pyroclient raises a plain ValueError if /status is not a 200: its subclasses are a malformed url or token
+        if refused or (isinstance(e, ValueError) and type(e) is not ValueError):
+            raise
+        logger.warning("API not reached: %r", e)
+        return None
 
 
 class Engine(Predictor):
@@ -208,12 +225,13 @@ class Engine(Predictor):
 
         # API Setup
         self.api_client: dict[str, Any] = {}
+        self._api_url = api_url or ""
+        self._api_tokens: Dict[str, str] = {}  # one per camera ip, its client is created by connect_api
+        self._api_retry_delay = API_RETRY_PERIOD
+        self._api_retry_at: Optional[float] = None  # time.monotonic() of the next try, None before a failure
         if isinstance(api_url, str) and isinstance(cam_creds, dict):
-            # Instantiate clients for each camera
             for id_, (camera_token, _) in cam_creds.items():
-                ip = id_.split("_")[0]
-                if ip not in self.api_client:
-                    self.api_client[ip] = client.Client(camera_token, api_url)
+                self._api_tokens.setdefault(id_.split("_")[0], camera_token)
 
         # Cache & relaxation
         self.frame_saving_period = frame_saving_period
@@ -254,6 +272,8 @@ class Engine(Predictor):
         self._cache = Path(cache_folder)  # with Docker, the path has to be a bind volume
         if not self._cache.is_dir():
             raise ValueError(f"Cache folder does not exist: {self._cache}")
+
+        self.connect_api()
 
     def _new_state(self) -> Dict[str, Any]:
         state = super()._new_state()
@@ -566,6 +586,29 @@ class Engine(Predictor):
         area = (box[2] - box[0]) * (box[3] - box[1])
         return max(w, 0.0) * max(h, 0.0) / area if area > 0 else 0.0
 
+    def connect_api(self) -> None:
+        """Create the API client of the cameras that have none yet.
+
+        Called at startup and between two loops: until the API answers, detection goes on and the alerts wait
+        in the cache.
+        """
+        missing = [ip for ip in self._api_tokens if ip not in self.api_client]
+        if not missing or (self._api_retry_at is not None and time.monotonic() < self._api_retry_at):
+            return
+        for ip in missing:
+            api_client = connect_camera(self._api_tokens[ip], self._api_url)
+            if api_client is None:
+                self._api_retry_at = time.monotonic() + self._api_retry_delay
+                self._api_retry_delay = min(2 * self._api_retry_delay, API_RETRY_PERIOD_MAX)
+                return  # the same API serves every camera
+            self.api_client[ip] = api_client
+            if self._api_retry_at is not None:
+                logger.info("[%s] API reached", ip)
+                self.close_events()  # they may come from boxes that the occlusion masks hide
+            for cam_key, state in self._states.items():
+                if cam_key.split("_")[0] == ip:  # due now, not one period after the frames seen without the API
+                    state["last_image_sent"] = state["last_bbox_mask_fetch"] = None
+
     def heartbeat(self, cam_id: str, timeout: Optional[float] = None) -> Response:
         """Updates last ping of device"""
         ip = cam_id.split("_")[0]
@@ -757,7 +800,7 @@ class Engine(Predictor):
             logger.debug("[%s] No wildfire (confidence: %.2f%%)", cam_key, conf * 100)
 
         # Alert (use ongoing so hysteresis-relaxed threshold keeps staging frames during a dip).
-        if len(self.api_client) > 0 and isinstance(cam_id, str):
+        if (self.api_client or self._api_tokens) and isinstance(cam_id, str):
             if self.temporal is None:
                 if state["ongoing"]:
                     self._stage_event(cam_key, cam_id)
@@ -1309,6 +1352,8 @@ class Engine(Predictor):
                 # try to upload the oldest element
                 frame_info = self._alerts[0]
                 cam_id = frame_info["cam_id"]
+                if cam_id.split("_")[0] not in self.api_client:
+                    break  # kept until connect_api reaches the API
                 logger.info("[%s] Sending alert from %s", cam_id, frame_info["ts"])
 
                 # Save alert on device

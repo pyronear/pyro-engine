@@ -12,10 +12,10 @@ import sys
 
 import urllib3
 from dotenv import load_dotenv
-from pyroclient import client
+from requests.exceptions import RequestException
 
 from pyroengine import SystemController
-from pyroengine.engine import Engine
+from pyroengine.engine import Engine, connect_camera
 from pyroengine.logs import setup_logging
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -48,9 +48,16 @@ def main(args):
 
     # Validate that pose_ids from credentials exist in the API
     for ip, cam_data in camera_data.items():
-        api_client = client.Client(cam_data["token"], api_url)
-        response = api_client.get_current_poses()
-        response.raise_for_status()
+        api_client = connect_camera(cam_data["token"], api_url)
+        if api_client is None:
+            logger.warning("Starting without the API: pose_ids not verified")
+            break
+        try:
+            response = api_client.get_current_poses()
+            response.raise_for_status()
+        except RequestException as e:
+            logger.warning(f"Camera {ip} ({cam_data.get('name', '')}): pose_ids not verified: {e!r}")
+            continue
         api_pose_ids = {pose["id"] for pose in response.json()}
         local_pose_ids = set(cam_data.get("pose_ids", []))
         missing = local_pose_ids - api_pose_ids

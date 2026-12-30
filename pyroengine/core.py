@@ -458,6 +458,7 @@ class SystemController:
         """
         while True:
             start_ts = time.time()
+            self.engine.connect_api()
 
             if not self.is_day:
                 for ip in self.camera_data:

@@ -340,6 +340,7 @@ def test_maintenance_round_sends_alerts_but_leaves_cameras_alone(
     with pytest.raises(RoundEndError):
         controller.main_loop(period=30)
 
+    mock_engine.connect_api.assert_called_once()
     mock_engine._process_alerts.assert_called_once()
     assert not mock_client.get_patrol_status.called
     assert not mock_client.start_patrol.called
@@ -373,6 +374,7 @@ def test_night_stops_running_patrols(mock_client_class, mock_engine, mock_camera
         controller.main_loop(period=30)
 
     mock_client.stop_patrol.assert_called_once_with("192.168.1.1")
+    mock_engine.connect_api.assert_called_once()
 
 
 @patch("pyroengine.core.PyroCameraAPIClient")
