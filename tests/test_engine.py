@@ -13,7 +13,9 @@ import onnx
 import pytest
 from dotenv import load_dotenv
 from PIL import Image
-from requests.exceptions import ReadTimeout, RequestException
+from pyroclient.exceptions import HTTPRequestError
+from requests.exceptions import ChunkedEncodingError, InvalidHeader, MissingSchema, ReadTimeout, RequestException
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.models import Response
 
 from pyroengine.engine import CONTEXT_MAX_SIDE, ContextCrop, Engine
@@ -979,3 +981,123 @@ def test_heartbeat_keeps_the_camera_location_for_the_shift(tmp_path):
     engine.api_client["1.2.3.4"] = client_mock
     engine.maybe_heartbeat("1.2.3.4_0")
     assert engine.cam_coords["1.2.3.4"] == (48.9, 2.4)
+
+
+@pytest.fixture
+def api():
+    """The alert API seen by the engine: `Client` is the class it instantiates, `clock[0]` its monotonic time."""
+    api_client = MagicMock()
+    api_client.list_pose_masks.return_value = MagicMock(json=MagicMock(return_value=[]))
+    api_client.create_detection.return_value = MagicMock(status_code=201)
+    clock = [1000.0]
+    with (
+        patch("pyroengine.engine.client.Client", return_value=api_client) as client_class,
+        patch("pyroengine.engine.time", MagicMock(wraps=time, monotonic=lambda: clock[0])),
+    ):
+        yield MagicMock(Client=client_class, client=api_client, clock=clock)
+
+
+def _build_two_camera_engine(tmp_path):
+    cam_creds = {"10.0.0.1_0": ("tok1", 3), "10.0.0.2": ("tok2", 4)}
+    engine = Engine(api_url="http://stub", cache_folder=str(tmp_path), cam_creds=cam_creds, nb_consecutive_frames=2)
+    engine.model = MagicMock(return_value=np.array([[0.4, 0.4, 0.6, 0.6, 0.9]]))
+    return engine
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RequestsConnectionError("Failed to resolve 'api'"),
+        ReadTimeout("slow api"),
+        ChunkedEncodingError("answer cut short"),
+        ValueError("unable to reach host http://stub"),
+        HTTPRequestError(503, "starting"),
+        HTTPRequestError(429, "too many logins"),
+    ],
+)
+def test_engine_starts_without_api_and_sends_alerts_once_reached(tmp_path, mock_forest_image, api, failure):
+    api.Client.side_effect = failure
+    engine = _build_two_camera_engine(tmp_path)
+    engine.save_detections_frames = True
+    engine._local_backup = MagicMock()
+
+    # Without the API, frames are analysed and the alerts wait in the cache
+    for _ in range(3):
+        engine.predict(mock_forest_image, "10.0.0.1_0")
+    staged = len(engine._alerts)
+    assert staged > 0
+    engine._process_alerts()
+    assert len(engine._alerts) == staged
+    engine._local_backup.assert_not_called()  # saved once, when they are sent
+
+    # The API is back, but it is only tried again after the delay
+    api.Client.side_effect = None
+    engine.connect_api()
+    assert engine.api_client == {}
+    api.clock[0] += 10
+    engine.connect_api()
+    assert set(engine.api_client) == {"10.0.0.1", "10.0.0.2"}
+    engine._process_alerts()
+    assert api.client.create_detection.call_count == engine._local_backup.call_count == staged
+    assert len(engine._alerts) == 0
+
+    # The events seen without the masks are over, and the next frame asks for the masks and sends the periodical image
+    assert len(engine._states["10.0.0.1_0"]["last_predictions"]) == 0
+    engine.predict(mock_forest_image, "10.0.0.1_0")
+    api.client.update_last_image.assert_called_once()
+    api.client.list_pose_masks.assert_called_once_with(3)
+
+    # Every camera has its client: nothing left to try
+    calls = api.Client.call_count
+    api.clock[0] += 3600
+    engine.connect_api()
+    assert api.Client.call_count == calls
+
+
+def test_api_retry_delay_doubles_up_to_one_minute(tmp_path, api):
+    api.Client.side_effect = ReadTimeout("slow api")
+    engine = _build_two_camera_engine(tmp_path)
+
+    tries = []
+    for second in range(1, 260):
+        api.clock[0] = 1000.0 + second
+        calls = api.Client.call_count
+        engine.connect_api()
+        if api.Client.call_count > calls:
+            assert api.Client.call_count == calls + 1  # one camera is enough to know the API does not answer
+            tries.append(second)
+    assert tries == [10, 30, 70, 130, 190, 250]
+
+
+def test_api_lost_between_two_cameras(tmp_path, api):
+    api.Client.side_effect = [api.client, ReadTimeout("slow api")]
+    engine = _build_two_camera_engine(tmp_path)
+    assert set(engine.api_client) == {"10.0.0.1"}
+
+    api.Client.reset_mock(side_effect=True)
+    api.clock[0] += 10
+    engine.connect_api()
+    api.Client.assert_called_once_with("tok2", "http://stub")
+    assert set(engine.api_client) == {"10.0.0.1", "10.0.0.2"}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        HTTPRequestError(401, "Invalid token"),
+        HTTPRequestError(404, "No such camera"),
+        MissingSchema("Invalid URL ''"),
+        InvalidHeader("Invalid token"),
+    ],
+)
+def test_wrong_credentials_stop_the_engine(tmp_path, api, error):
+    api.Client.side_effect = error
+    with pytest.raises(type(error)):
+        _build_two_camera_engine(tmp_path)
+
+    api.Client.side_effect = ReadTimeout("slow api")
+    engine = _build_two_camera_engine(tmp_path)
+    api.Client.side_effect = error
+    api.clock[0] += 10
+    with pytest.raises(type(error)):
+        engine.connect_api()
